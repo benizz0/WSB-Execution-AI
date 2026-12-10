@@ -368,7 +368,9 @@ model between the user and the sandbox.
    2026-12-04:** 56 workspace tests pass; in a real sandbox
    `tests/sandbox/acceptance.ps1` 15/15, `robustness.ps1` 6/6 (after a fix
    to the script's exit code capture under Windows PowerShell 5.1),
-   `desktop.ps1` 25/25.
+   `desktop.ps1` 25/25. Re-run on 2026-12-10 with outputs kept in
+   `tests/sandbox/reference/`: acceptance 15 PASS, robustness 6 PASS,
+   desktop 24 PASS plus one INFO line, no FAIL.
 2. **Hardening in the new crates (P0 gaps 1, 2, 3, 12):** rotation, disk
    guard, file transfer, missing sandbox scenarios. Done when the scripts
    in `tests/sandbox/` and the new scenarios pass in a real sandbox.

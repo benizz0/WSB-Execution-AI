@@ -1,0 +1,113 @@
+# desktop.ps1 reference output
+# date: 2026-12-10
+# commit: 3d21bd8 (working tree has changes)
+# build: wsb-toolkit 0.2.0 (build 0.2.0-0098f096200059c0)
+# host: Windows 11 Pro 26H2, build 26300.10248
+# shell: Windows PowerShell 5.1.26100.10248
+# duration: 37.1 s, script exit code: 0
+# counted lines: PASS 24, FAIL 0
+
+PASS start --desktop (15 261 ms)
+    wsb-bridge: sandbox b17ab57b-8868-44b6-b16c-ca0ebcb84dfb started in 4.1s
+
+    wsb-bridge: remote desktop client connected in 1.5s
+
+    wsb-bridge: desktop agent ready in 10.0s, 5 client window(s) hidden
+
+    session: %USERPROFILE%\.wsb-bridge\sessions\s-1796933751-15060-3a084384
+
+    sandbox id: b17ab57b-8868-44b6-b16c-ca0ebcb84dfb
+
+    agent: pid 1268 protocol v1 computer=821FA4C8-89FB-4;user=821FA4C8-89FB-4$;domain=WORKGROUP;agent_version=0.2.0;build=0.2.0-0098f096200059c0
+
+PASS info (191 ms)
+    screen: 2736x1111
+
+    logical: 1280x520 (screenshots and coordinates)
+
+    cursor: 640,259
+
+    input desktop: Default
+
+    foreground: ""
+
+    session: 1 (pid 4544)
+PASS screenshot png (982 ms)
+    %USERPROFILE%\AppData\Local\Temp\wsb-reference-desktop-992\1-initial.png: 1280x520 Png, 1766123 bytes (screen 2736x1111, 818 ms)
+PASS key win+r (145 ms)
+    pressed 2 key(s)
+PASS type cmd (98 ms)
+    typed 3 characters
+PASS key enter (42 ms)
+    pressed 1 key(s)
+PASS windows (cmd open) (69 ms)
+    0x30056 pid=6784 36,36 465x243 foreground "Administrateur\u{a0}: C:\\Windows\\system32\\cmd.exe"
+INFO type --stdin: typed 33 characters
+PASS screenshot jpeg (151 ms)
+    %USERPROFILE%\AppData\Local\Temp\wsb-reference-desktop-992\2-cmd.jpg: 1280x520 Jpeg, 127624 bytes (screen 2736x1111, 98 ms)
+PASS drag cmd title bar (523 ms)
+    dragged Left from 156,44 to 556,144
+PASS cmd window moved (56 ms)
+    0x30056 pid=6784 436,136 465x243 foreground "Administrateur\u{a0}: C:\\Windows\\system32\\cmd.exe"
+PASS double-click Recycle Bin (141 ms)
+    clicked Left x2 at 20,15
+PASS activate cmd (201 ms)
+    activated 0x30056 "Administrateur\u{a0}: C:\\Windows\\system32\\cmd.exe"
+PASS scroll up (117 ms)
+    scrolled -5 at 760,260
+PASS right-click desktop (99 ms)
+    clicked Right x1 at 1100,300
+PASS screenshot jpeg (113 ms)
+    %USERPROFILE%\AppData\Local\Temp\wsb-reference-desktop-992\3-menu.jpg: 1280x520 Jpeg, 115148 bytes (screen 2736x1111, 74 ms)
+PASS key esc (134 ms)
+    pressed 1 key(s)
+PASS click outside the screen is refused (53 ms)
+    wsb-toolkit: point 5000,10 outside the screen (0..1280 x 0..520)
+PASS screenshot while disconnected fails (38 ms)
+    wsb-toolkit: no input desktop (error 5): the sandbox session is disconnected (client window closed?); run `wsb-toolkit desktop reconnect` on the host
+PASS status shows the client is gone (442 ms)
+    session: %USERPROFILE%\.wsb-bridge\sessions\s-1796933751-15060-3a084384
+
+    mode: wsb
+
+    sandbox: b17ab57b-8868-44b6-b16c-ca0ebcb84dfb (running)
+
+    agent: pid 1268 computer=821FA4C8-89FB-4;user=821FA4C8-89FB-4$;domain=WORKGROUP;agent_version=0.2.0;build=0.2.0-0098f096200059c0
+
+    network: disabled
+
+    transport: host->guest 49 B, guest->host 140 B (limit 268435456 B each)
+
+PASS reconnect (1 997 ms)
+    client reconnected in 1.3s
+
+    desktop available (screen 2736x1111, logical 1280x520), 4 client window(s) hidden, 2.0s
+PASS windows preserved (89 ms)
+    0x30056 pid=6784 436,136 465x243 "Administrateur\u{a0}: C:\\Windows\\system32\\cmd.exe"
+
+    0x3021c pid=4880 378,103 532x300 "Corbeille : Explorateur de fichiers"
+PASS screenshot after reconnect (248 ms)
+    %USERPROFILE%\AppData\Local\Temp\wsb-reference-desktop-992\4-reconnected.jpg: 1280x520 Jpeg, 11187 bytes (screen 2736x1111, 199 ms)
+PASS status (988 ms)
+    session: %USERPROFILE%\.wsb-bridge\sessions\s-1796933751-15060-3a084384
+
+    mode: wsb
+
+    sandbox: b17ab57b-8868-44b6-b16c-ca0ebcb84dfb (running)
+
+    agent: pid 1268 computer=821FA4C8-89FB-4;user=821FA4C8-89FB-4$;domain=WORKGROUP;agent_version=0.2.0;build=0.2.0-0098f096200059c0
+
+    network: disabled
+
+    transport: host->guest 71 B, guest->host 162 B (limit 268435456 B each)
+
+PASS stop (2 277 ms)
+    wsb-bridge: desktop agent shutdown acknowledged
+
+    wsb-bridge: agent shutdown acknowledged
+
+    wsb-bridge: sandbox b17ab57b-8868-44b6-b16c-ca0ebcb84dfb stopped
+
+    session stopped and cleaned up
+screenshots: %USERPROFILE%\AppData\Local\Temp\wsb-reference-desktop-992
+failures: 0

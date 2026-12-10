@@ -1,0 +1,21 @@
+# robustness.ps1 reference output
+# date: 2026-12-10
+# commit: 3d21bd8 (working tree has changes)
+# build: wsb-toolkit 0.2.0 (build 0.2.0-0098f096200059c0)
+# host: Windows 11 Pro 26H2, build 26300.10248
+# shell: Windows PowerShell 5.1.26100.10248
+# duration: 78.9 s, script exit code: 0
+# counted lines: PASS 6, FAIL 0
+
+=== [PASS] agent crash - exit=125 after 22.3 s; wsb-bridge: agent not responding: no answer for 20s
+=== [PASS] stop after agent crash - exit=0 in 11.9 s
+=== [PASS] client crash - detected 3.1 s after the kill
+=== [PASS] session usable after client crash - exit=3
+=== [PASS] transport limit - exit=125, stdout=56064 chars; wsb-toolkit.exe : wsb-bridge: bridge error: guest-to-host transport limit reached (57324 bytes), stopping the session; 
+stop and restart the session
+Au caractère D:\AIWork\PocSandBox\wsb-bridge\tests\sandbox\robustness.ps1:59 : 8
++ $out = & $Exe exec --shell powershell "[Console]::Out.Write('y' * 300 ...
++        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (wsb-bridge: bri...art the session:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+=== [PASS] stop after transport limit - exit=0 in 12.8 s

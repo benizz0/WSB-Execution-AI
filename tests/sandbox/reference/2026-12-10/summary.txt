@@ -1,0 +1,3 @@
+acceptance  PASS  15  FAIL   0  exit 0  51 s
+robustness  PASS   6  FAIL   0  exit 0  78,9 s
+desktop     PASS  24  FAIL   0  exit 0  37,1 s
