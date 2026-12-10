@@ -18,17 +18,33 @@ function Try-Move($label, $from, $to) {
 function Try-MoveDir($label, $from, $to) {
     try { [IO.Directory]::Move($from, $to); "{0,-60} ok" -f $label } catch { "{0,-60} FAILED 0x{1:X8}" -f $label, $_.Exception.InnerException.HResult }
 }
-$root = Join-Path $env:TEMP "spk-diag2-$PID"
+# Work folders: not under %LOCALAPPDATA% (wsb.exe cannot map folders there,
+# see core/src/host/sandbox.rs, and the default %TEMP% is there), and not
+# under the bridge home (start refuses mappings that overlap it).
+$workBase = if ($env:WSB_SPIKE_DIR) { $env:WSB_SPIKE_DIR } else { Join-Path $env:USERPROFILE '.wsb-spikes' }
+function Start-Session([string[]]$StartArgs) {
+    & $Exe status *> $null
+    if ($LASTEXITCODE -eq 0) { throw 'a session is already active; stop it first' }
+    $o = & $Exe start @StartArgs 2>&1 | ForEach-Object { "$_" }
+    $code = $LASTEXITCODE
+    $o | ForEach-Object { Write-Host $_ }
+    if ($code -ne 0) { throw "start failed ($code)" }
+    $line = $o | Where-Object { $_ -match '^session: (.+)$' } | Select-Object -First 1
+    if (-not $line) { throw 'start did not print the session folder' }
+    ($line -replace '^session: ', '').Trim()
+}
+$root = Join-Path $workBase "rename-$PID"
 $data = Join-Path $root 'spkdata'; $stage = Join-Path $root 'staging'
 New-Item -ItemType Directory -Force $data, $stage | Out-Null
 $b = New-Object byte[] 4096
 [IO.File]::WriteAllBytes((Join-Path $data 'pre.bin'), $b)
 Try-Move 'before start: rename in folder to be mapped' (Join-Path $data 'pre.bin') (Join-Path $data 'pre2.bin')
 [IO.File]::WriteAllBytes((Join-Path $data 'old.bin'), $b)
-& $Exe start --map-ro $data | Out-Null
+try { $sessDir = Start-Session @('--map-ro', $data) }
+catch { Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue; throw }
+# Only now does the session belong to this script: stop it in finally.
 try {
-    $sess = Get-ChildItem (Join-Path $env:USERPROFILE '.wsb-bridge\sessions') -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    $rx = Join-Path $sess.FullName 'rx'
+    $rx = Join-Path $sessDir 'rx'
     [IO.File]::WriteAllBytes((Join-Path $data 'a.tmp'), $b)
     Try-Move 'running: rename new file in mapped RO root' (Join-Path $data 'a.tmp') (Join-Path $data 'a.bin')
     Try-Move 'running: rename file created before start' (Join-Path $data 'old.bin') (Join-Path $data 'old2.bin')

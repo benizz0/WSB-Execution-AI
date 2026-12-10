@@ -212,7 +212,22 @@ $lines = New-Object 'Collections.Generic.List[string]'
 function Log([string]$s) { $lines.Add($s); Write-Host $s }
 
 # --- Folders and session ---------------------------------------------------
-$root = Join-Path $env:TEMP "wsb-spike-$PID"
+# Work folders: not under %LOCALAPPDATA% (wsb.exe cannot map folders there,
+# see core/src/host/sandbox.rs, and the default %TEMP% is there), and not
+# under the bridge home (start refuses mappings that overlap it).
+$workBase = if ($env:WSB_SPIKE_DIR) { $env:WSB_SPIKE_DIR } else { Join-Path $env:USERPROFILE '.wsb-spikes' }
+function Start-Session([string[]]$StartArgs) {
+    & $Exe status *> $null
+    if ($LASTEXITCODE -eq 0) { throw 'a session is already active; stop it first' }
+    $o = & $Exe start @StartArgs 2>&1 | ForEach-Object { "$_" }
+    $code = $LASTEXITCODE
+    $o | ForEach-Object { Write-Host $_ }
+    if ($code -ne 0) { throw "start failed ($code)" }
+    $line = $o | Where-Object { $_ -match '^session: (.+)$' } | Select-Object -First 1
+    if (-not $line) { throw 'start did not print the session folder' }
+    ($line -replace '^session: ', '').Trim()
+}
+$root = Join-Path $workBase "files-$PID"
 $ctl = Join-Path $root 'spkctl'
 $data = Join-Path $root 'spkdata'
 New-Item -ItemType Directory -Force $ctl, $data | Out-Null
@@ -221,21 +236,17 @@ Set-Content -Path (Join-Path $ctl 'guest.ps1') -Value $guest -Encoding UTF8
 $gData = 'C:\bridge\in\spkdata'
 $gSpike = 'C:\bridge\rx\spike'
 
-& $Exe status *> $null
-if ($LASTEXITCODE -eq 0) { throw 'a session is already active; stop it first' }
 $swStart = [Diagnostics.Stopwatch]::StartNew()
-& $Exe start --map-ro $ctl --map-ro $data
-if ($LASTEXITCODE -ne 0) { throw "start failed ($LASTEXITCODE)" }
+try { $sessDir = Start-Session @('--map-ro', $ctl, '--map-ro', $data) }
+catch { Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue; throw }
 Log "start: $([math]::Round($swStart.Elapsed.TotalSeconds, 1)) s"
 
 # From here on the session must be stopped whatever fails (see finally).
 $proc = $null
 try {
-$sessions = Join-Path $env:USERPROFILE '.wsb-bridge\sessions'
-$session = Get-ChildItem $sessions -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-$hRx = Join-Path $session.FullName 'rx'
+$hRx = Join-Path $sessDir 'rx'
 $hSpike = Join-Path $hRx 'spike'
-if (-not (Test-Path (Join-Path $hRx 'stream.bin'))) { throw "rx folder not found under $($session.FullName)" }
+if (-not (Test-Path (Join-Path $hRx 'stream.bin'))) { throw "rx folder not found under $sessDir" }
 
 $psi = New-Object Diagnostics.ProcessStartInfo
 $psi.FileName = $Exe
