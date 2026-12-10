@@ -159,7 +159,7 @@ Décisions :
    `DllImport`. Node.js n'a pas de FFI intégré : il faut une dépendance
    (`koffi`) ou un addon natif (napi-rs, qui produit un fichier `.node` au
    lieu d'utiliser la DLL) ; Deno et Bun ont un FFI intégré. Le runtime JS
-   est une question ouverte (section 10).
+   retenu est Node.js (section 10).
 6. **Dépendances.** Le cœur reste limité à `windows-sys`. `wsb-mcp` peut
    ajouter `serde`/`serde_json` pour JSON-RPC : un parseur JSON écrit à la
    main ne vaut pas le risque. La sortie `--json` de la CLI est assez simple
@@ -281,8 +281,9 @@ l'interface de ce programme ».
 
 - `exec` tourne en **SYSTEM** : les réglages HKCU, les fichiers par
   utilisateur et les installations par utilisateur atterrissent dans le
-  profil SYSTEM. Utiliser le bureau (session utilisateur,
-  `WDAGUtilityAccount`) pour le comportement par utilisateur.
+  profil SYSTEM. Utiliser `exec` avec `as_user`, ou le
+  bureau (session utilisateur, `WDAGUtilityAccount`), pour le comportement
+  par utilisateur.
 - L'UAC est désactivé dans la sandbox, l'élévation ne demande donc jamais
   de confirmation. Une opération qui fonctionne dans la sandbox peut encore
   échouer ou demander une élévation sous UAC sur une vraie machine.
@@ -318,7 +319,7 @@ utilisable, **P2** plus tard.
 | # | Manque (comportement du POC) | Changement proposé | Priorité |
 |---|---|---|---|
 | 1 | Fichiers de transport de taille fixe : une fois pleins, il faut redémarrer la session (256 Mio exec, 1 Gio desktop ; ~700 captures PNG ou ~6000 JPEG) | Rotation de segments : l'hôte annonce une nouvelle paire de fichiers dans un message de contrôle, l'agent bascule après acquittement. Autre option : écrire chaque capture dans son propre fichier sous `rx\`, avec contrôle de taille | P0 |
-| 2 | Saturation du disque : la sandbox peut remplir le volume hôte via `rx\` | Placer le dossier de travail du serveur sur un VHD de taille fixe ou un volume à quota ; surveiller l'espace libre et arrêter la session sous un seuil | P0 |
+| 2 | Saturation du disque : la sandbox peut remplir le volume hôte via `rx\` | Refuser de démarrer sous un seuil d'espace libre configurable (10 Go par défaut) et plafonner les octets reçus par session ; surveiller l'espace libre et arrêter la session sous le seuil ; un VHD de taille fixe ou un volume à quota est documenté comme option | P0 |
 | 3 | Pas de transfert de fichiers : entrées seulement via `--map-ro`, sorties seulement via stdout | `put_file` : l'hôte copie dans un dossier de dépôt en lecture seule propre à la session (`C:\bridge\in\staging`). `get_file` : l'invité copie dans `rx\out\`, l'hôte vérifie le nom, la limite de taille et le type, et refuse les points d'analyse (reparse points), comme le code de nettoyage | P0 |
 | 4 | L'agent bureau n'est pas relancé s'il meurt ; le relancer sur les anciens fichiers rejouerait les anciennes requêtes | Créer une nouvelle paire de fichiers desktop (nouveaux identifiants, nouveau Hello) et lancer un nouvel agent avec `wsb exec --run-as ExistingLogin` | P1 |
 | 5 | La résolution peut changer après une reconnexion | Le serveur invalide la taille de la dernière capture et exige une nouvelle capture avant d'accepter des coordonnées | P1 |
@@ -329,7 +330,7 @@ utilisable, **P2** plus tard.
 | 10 | Une sandbox à la fois, multi-instance non testé | Tester plusieurs instances `wsb start` ; si possible, un répertoire home par identifiant de session | P2 |
 | 11 | Sortie CLI en texte seulement | `--json` sur `start`, `status`, `exec` et `desktop` ; c'est l'interface des modules de script à l'étape 1, donc un format stable et versionné | P1 |
 | 12 | Non testé : verrouillage/veille de l'hôte, multi-écran, mise à l'échelle de l'affichage hôte, limite du transport desktop, longues sessions | Les ajouter aux scripts d'acceptation avant la release | P0 |
-| 13 | Exécutable non signé, build manuel | Signature de code de chaque exécutable (et de la DLL à l'étape 2), releases versionnées, somme de contrôle ; la copie de l'agent dans la session reste le fichier signé ; fichiers `.pdb` publiés à part | P1 |
+| 13 | Exécutable non signé, build manuel | Releases versionnées avec sommes SHA-256 publiées, avertissement SmartScreen documenté ; signature de code de chaque exécutable (et de la DLL à l'étape 2) reportée jusqu'à une diffusion plus large (section 10) ; fichiers `.pdb` publiés à part | P1 |
 | 14 | Journaux : journaux d'agent plafonnés dans `rx\`, messages de l'hôte sur stderr | Journal serveur avec identifiant de session, une ligne par appel d'outil (outil, paramètres sans secrets, durée, taille du résultat) ; garder les journaux de la sandbox comme pièces jointes non fiables | P1 |
 | 15 | Un seul crate et un seul exécutable pour l'hôte et l'invité | Découpage en `wsb-core` (bibliothèque), `wsb-agent.exe`, `wsb-toolkit.exe`, `wsb-mcp.exe` ; identifiant de build vérifié à la négociation | **fait** le 2026-12-04 (sauf `wsb-mcp.exe`) |
 | 16 | Pas d'interface de script en dehors du texte de la CLI | Modules PowerShell, Python et JS au-dessus de `wsb-toolkit.exe --json` (étape 1), avec les mêmes noms de fonctions dans les trois langages | P1 |
@@ -388,10 +389,11 @@ de placer un modèle entre l'utilisateur et la sandbox.
   dont Windows Sandbox a besoin ; vérifier avant de compter dessus.
 - **Évaluation de la skill :** le jeu d'opérations de la section 5, taux de
   réussite par cas, nombre d'appels d'outils et durée par exécution.
+  Cible : 5 essais par cas, au moins 90 % au global, aucun cas sous 60 %.
 - **Critères de release :** tout ce qui précède au vert,
   `cargo clippy -D warnings`, une revue de sécurité de la couche MCP
-  (validation des paramètres, gestion des chemins, limites), binaires
-  signés.
+  (validation des paramètres, gestion des chemins, limites), sommes
+  SHA-256 publiées.
 
 ## 9. Ordre des travaux
 
@@ -420,15 +422,42 @@ de placer un modèle entre l'utilisateur et la sandbox.
 5. **Skill et évaluation :** `SKILL.md`, exemples, jeu d'opérations de la
    section 5, taux de réussite mesuré.
 6. **Autres manques P1 :** relance de l'agent bureau, gestion de la
-   résolution, UTF-8, journaux, signature.
+   résolution, UTF-8, journaux.
 7. **Points P2** quand les évaluations ou les utilisateurs des modules en
    montrent le besoin : `wsb_core.dll` (étape 2), UI Automation, démarrage à
    chaud, plusieurs sandboxes.
 
 ## 10. Questions ouvertes
 
-- Quel runtime JS : Node.js (FFI via `koffi` ou addon napi-rs à
-  l'étape 2), Deno ou Bun (FFI intégré) ? L'étape 1 fonctionne avec tous.
+Tranché le 2026-12-10 :
+
+- **Dépôt :** public sur GitHub, `benizz0/WSB-Execution-AI`, branche
+  `main` ; CI sur GitHub Actions.
+- **Client MCP :** Claude Code d'abord (`.mcp.json`, tests et évaluation
+  scriptés) ; Claude Desktop documenté ensuite.
+- **Cible de release de la skill :** 5 essais par cas, au moins 90 % de
+  réussite globale et aucun cas sous 60 %. C'est un objectif, pas un
+  résultat.
+- **Entrées de l'évaluation :** scripts, configurations et fichiers
+  exemples écrits dans le dépôt ; outils et installeurs tiers téléchargés
+  au moment de l'évaluation depuis une URL avec SHA-256 épinglé, jamais
+  commités.
+- **Compte d'exécution :** `exec` reste en SYSTEM par défaut ; une option
+  `as_user` lance la commande via l'agent bureau, dans la session de
+  l'utilisateur de la sandbox, pour les opérations par utilisateur.
+- **Rapports :** dans le résultat MCP ; une option `report_dir` écrit aussi
+  un rapport Markdown et les captures PNG dans un dossier hôte choisi par
+  l'appelant.
+- **Signature de code :** pas pour l'instant. Releases non signées, avec
+  sommes SHA-256 publiées et avertissement SmartScreen documenté ; à revoir
+  si la diffusion s'élargit.
+- **Budget disque :** refus de démarrer sous un seuil d'espace libre
+  configurable (10 Go par défaut) et plafond d'octets reçus par session ;
+  un VHD de taille fixe est documenté comme option, pas imposé.
+- **Runtime JS :** Node.js ; FFI de l'étape 2 via `koffi` ou un addon
+  napi-rs, choisi à l'étape 7.
+
+Encore ouvert :
 
 - Windows Sandbox permet-il plusieurs instances simultanées sur le même hôte
   avec `wsb.exe` ? Non testé.
@@ -436,9 +465,3 @@ de placer un modèle entre l'utilisateur et la sandbox.
   certificats, modules linguistiques) sans ralentir le démarrage ?
 - Quelle taille d'image donne la meilleure précision de clic pour le modèle
   cible : 1280 px de large, ou moins ?
-- Le serveur doit-il exécuter l'`exec` de l'agent SYSTEM en tant
-  qu'utilisateur de la sandbox (via la session bureau) pour les opérations
-  par utilisateur ?
-- Où doivent vivre les rapports : seulement dans le résultat MCP, ou aussi
-  en fichiers (Markdown + captures) dans un dossier choisi par
-  l'utilisateur ?

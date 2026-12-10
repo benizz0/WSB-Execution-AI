@@ -148,7 +148,7 @@ Decisions:
    `DllImport`. Node.js has no built-in FFI: it needs a dependency
    (`koffi`) or a native addon (napi-rs, which produces a `.node` file
    instead of using the DLL); Deno and Bun have a built-in FFI. The JS
-   runtime is an open question (section 10).
+   runtime is Node.js (decided, section 10).
 6. **Dependencies.** The core stays `windows-sys` only. `wsb-mcp` may add
    `serde`/`serde_json` for JSON-RPC: a hand-written JSON parser is not
    worth the risk. The CLI's `--json` output is simple enough to write
@@ -259,8 +259,8 @@ Windows", "take screenshots of this program's UI".
 **Traps to document in the skill (all seen in the POC):**
 
 - `exec` runs as **SYSTEM**: HKCU settings, per-user files and per-user
-  installs land in the SYSTEM profile. Use the desktop (user session,
-  `WDAGUtilityAccount`) for per-user behaviour.
+  installs land in the SYSTEM profile. Use `exec` with `as_user`, or the desktop
+  (user session, `WDAGUtilityAccount`), for per-user behaviour.
 - UAC is disabled in the sandbox, so elevation never prompts. An operation
   that works in the sandbox may still fail or prompt under UAC on a real
   machine.
@@ -291,7 +291,7 @@ Each item is a known limit of the POC, with a proposed fix. Priority:
 | # | Gap (POC behaviour) | Proposed change | Priority |
 |---|---|---|---|
 | 1 | Fixed-size transport files: when full, the session must be restarted (256 MiB exec, 1 GiB desktop; ~700 PNG or ~6000 JPEG screenshots) | Segment rotation: the host announces a new file pair in a control message, the agent switches after acknowledging. Alternatively, write each screenshot to its own file in `rx\` with a size check | P0 |
-| 2 | Disk saturation: the sandbox can fill the host volume through `rx\` | Put the server work folder on a fixed-size VHD or a quota-limited volume; monitor free space and stop the session below a threshold | P0 |
+| 2 | Disk saturation: the sandbox can fill the host volume through `rx\` | Refuse to start below a configurable free-space threshold (default 10 GB) and cap the bytes received per session; monitor free space and stop the session below the threshold; a fixed-size VHD or quota-limited volume is documented as an option | P0 |
 | 3 | No file transfer: inputs only through `--map-ro`, outputs only through stdout | `put_file`: host copies into a per-session read-only staging folder (`C:\bridge\in\staging`). `get_file`: guest copies into `rx\out\` and the host checks name, size limit and type, and refuses reparse points, as in the cleanup code | P0 |
 | 4 | The desktop agent is not restarted if it dies; restarting it on the old files would replay old requests | Start a new desktop file pair (new ids, new Hello) and launch a fresh agent with `wsb exec --run-as ExistingLogin` | P1 |
 | 5 | Resolution may change after a reconnection | The server invalidates the last screenshot size and requires a new screenshot before coordinates are accepted | P1 |
@@ -302,7 +302,7 @@ Each item is a known limit of the POC, with a proposed fix. Priority:
 | 10 | One sandbox at a time, multi-instance not tested | Test several `wsb start` instances; if possible, one home directory per session id | P2 |
 | 11 | Text-only CLI output | `--json` on `start`, `status`, `exec` and `desktop`; it is the interface of the script modules in stage 1, so it is a stable, versioned format | P1 |
 | 12 | Not tested: host lock/sleep, multiple monitors, host display scaling, desktop transport limit, long sessions | Add them to the acceptance scripts before release | P0 |
-| 13 | Unsigned executable, manual build | Code signing of every executable (and of the DLL in stage 2), versioned releases, checksum; the agent copy in the session stays the signed file; `.pdb` files published apart | P1 |
+| 13 | Unsigned executable, manual build | Versioned releases with published SHA-256 checksums, SmartScreen warning documented; code signing of every executable (and of the DLL in stage 2) deferred until distribution widens (section 10); `.pdb` files published apart | P1 |
 | 14 | Logs: size-capped agent logs in `rx\`, host messages on stderr | Server log with session id, one line per tool call (tool, parameters without secrets, duration, result size); keep sandbox logs as untrusted attachments | P1 |
 | 15 | One crate and one executable for host and guest | Split into `wsb-core` (library), `wsb-agent.exe`, `wsb-toolkit.exe`, `wsb-mcp.exe`; build id checked in the handshake | **done** 2026-12-04 (except `wsb-mcp.exe`) |
 | 16 | No scripting interface besides the CLI text | PowerShell, Python and JS modules over `wsb-toolkit.exe --json` (stage 1), with the same function names in the three languages | P1 |
@@ -352,10 +352,11 @@ model between the user and the sandbox.
   Hosted CI runners usually lack the virtualization Windows Sandbox needs;
   check before relying on them.
 - **Skill evaluation:** the operation set from section 5, success rate per
-  case, tool calls and time per run.
+  case, tool calls and time per run. Target: 5 runs per case, at least
+  90 % overall, no case below 60 %.
 - **Release gate:** all of the above green, `cargo clippy -D warnings`, a
   security review of the MCP layer (parameter validation, path handling,
-  limits), signed binaries.
+  limits), published SHA-256 checksums.
 
 ## 9. Order of work
 
@@ -382,14 +383,40 @@ model between the user and the sandbox.
 5. **Skill and evaluation:** `SKILL.md`, examples, operation set from
    section 5, measured success rate.
 6. **Other P1 gaps:** desktop agent restart, resolution handling, UTF-8,
-   logs, signing.
+   logs.
 7. **P2 items** when the evaluations or the module users show a need:
    `wsb_core.dll` (stage 2), UI Automation, warm start, multiple sandboxes.
 
 ## 10. Open questions
 
-- Which JS runtime: Node.js (FFI through `koffi` or a napi-rs addon in
-  stage 2), Deno or Bun (built-in FFI)? Stage 1 works with all of them.
+Decided on 2026-12-10:
+
+- **Repository:** public on GitHub, `benizz0/WSB-Execution-AI`, branch
+  `main`; CI on GitHub Actions.
+- **MCP client:** Claude Code first (`.mcp.json`, scripted tests and
+  evaluation); Claude Desktop documented afterwards.
+- **Release target for the skill:** 5 runs per case, at least 90 %
+  success overall and no case below 60 %. This is a target, not a result.
+- **Evaluation inputs:** scripts, configurations and sample files are
+  written in the repository; third-party tools and installers are
+  downloaded at evaluation time from a URL with a pinned SHA-256 and are
+  never committed.
+- **Execution account:** `exec` stays SYSTEM by default; an `as_user`
+  option runs the command through the desktop agent, in the sandbox
+  user's session, for per-user operations.
+- **Reports:** in the MCP result; a `report_dir` option also writes a
+  Markdown report and the PNG screenshots to a host folder the caller
+  chooses.
+- **Code signing:** not for now. Releases are unsigned, with published
+  SHA-256 checksums and the SmartScreen warning documented; revisit if
+  distribution widens.
+- **Disk budget:** refuse to start below a configurable free-space
+  threshold (default 10 GB) and cap the bytes received per session; a
+  fixed-size VHD is documented as an option, not required.
+- **JS runtime:** Node.js; stage 2 FFI through `koffi` or a napi-rs addon,
+  chosen in step 7.
+
+Still open:
 
 - Does Windows Sandbox allow several instances at once on the same host
   with `wsb.exe`? Not tested.
@@ -397,7 +424,3 @@ model between the user and the sandbox.
   certificates, language packs) without slowing down the start?
 - Which image size gives the best click accuracy for the target model:
   1280 px wide, or smaller?
-- Should the server run the SYSTEM agent's `exec` as the sandbox user
-  instead (through the desktop session) for per-user operations?
-- Where should reports live: only in the MCP result, or also as files
-  (Markdown + screenshots) in a folder the user chooses?
