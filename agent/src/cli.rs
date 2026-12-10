@@ -1,0 +1,158 @@
+//! Command line of the guest agent (no external parser on purpose).
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use wsb_core::args::{Args, check_payload};
+use wsb_core::diagnostics::{benchmark, fsprobe};
+use wsb_core::transport::PollConfig;
+
+use crate::guest::agent::{self, AgentConfig};
+use crate::guest::desktop::{self as desktop_agent, DesktopConfig};
+
+const USAGE: &str = r#"wsb-agent - guest agent of wsb-bridge (runs inside Windows Sandbox)
+
+Started by the host (wsb-toolkit), not by hand.
+
+  wsb-agent agent --tx FILE --rx FILE [--log FILE] [--poweroff-on-shutdown] ...
+  wsb-agent desktop-agent --tx FILE --rx FILE [--log FILE] [--width N] [--detach] ...
+  wsb-agent diag-guest --tx DIR --rx DIR
+  wsb-agent bench-echo --in FILE --out FILE --poll-ms N
+  wsb-agent --version
+"#;
+
+pub fn run(argv: Vec<String>) -> i32 {
+    let mut a = Args::new(argv);
+    let Some(cmd) = a.next() else {
+        eprint!("{USAGE}");
+        return 2;
+    };
+    let r: Result<i32, String> = match cmd.as_str() {
+        "agent" => cmd_agent(&mut a),
+        "desktop-agent" => cmd_desktop_agent(&mut a),
+        "diag-guest" => cmd_diag_guest(&mut a),
+        "bench-echo" => cmd_bench_echo(&mut a),
+        "help" | "--help" | "-h" => {
+            print!("{USAGE}");
+            Ok(0)
+        }
+        "--version" | "version" => {
+            println!(
+                "wsb-agent {} (build {})",
+                env!("CARGO_PKG_VERSION"),
+                wsb_core::BUILD_ID
+            );
+            Ok(0)
+        }
+        other => Err(format!("unknown command {other:?} (see `wsb-agent help`)")),
+    };
+    match r {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("wsb-agent: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_agent(a: &mut Args) -> Result<i32, String> {
+    let (mut tx, mut rx, mut log) = (None, None, None);
+    let mut cfg = AgentConfig::new(PathBuf::new(), PathBuf::new());
+    let (mut pmin, mut pmax) = (
+        cfg.poll.min.as_millis() as u64,
+        cfg.poll.max.as_millis() as u64,
+    );
+    while let Some(f) = a.next() {
+        match f.as_str() {
+            "--tx" => tx = Some(PathBuf::from(a.value(&f)?)),
+            "--rx" => rx = Some(PathBuf::from(a.value(&f)?)),
+            "--log" => log = Some(PathBuf::from(a.value(&f)?)),
+            "--poll-min-ms" => pmin = a.num(&f)?,
+            "--poll-max-ms" => pmax = a.num(&f)?,
+            "--max-file-size" => cfg.max_file_size = a.num(&f)?,
+            "--max-payload" => cfg.max_payload = check_payload(a.num(&f)?)?,
+            "--max-processes" => cfg.max_processes = a.num(&f)?,
+            "--client-timeout" => cfg.client_timeout = Duration::from_secs(a.num(&f)?),
+            "--poweroff-on-shutdown" => cfg.poweroff_on_shutdown = true,
+            "--flush" => cfg.flush_each_write = true,
+            "--buffered-reads" => cfg.unbuffered_reads = false,
+            other => return Err(format!("agent: unknown option {other}")),
+        }
+    }
+    cfg.tx_path = tx.ok_or("agent: --tx is required")?;
+    cfg.rx_path = rx.ok_or("agent: --rx is required")?;
+    cfg.log_path = log;
+    cfg.poll = PollConfig::adaptive(Duration::from_millis(pmin), Duration::from_millis(pmax));
+    agent::run(cfg).map(|_| 0)
+}
+
+fn cmd_desktop_agent(a: &mut Args) -> Result<i32, String> {
+    let all = a.remaining();
+    let (mut tx, mut rx, mut log, mut detach) = (None, None, None, false);
+    let mut cfg = DesktopConfig::new(PathBuf::new(), PathBuf::new());
+    let (mut pmin, mut pmax) = (
+        cfg.poll.min.as_millis() as u64,
+        cfg.poll.max.as_millis() as u64,
+    );
+    while let Some(f) = a.next() {
+        match f.as_str() {
+            "--tx" => tx = Some(PathBuf::from(a.value(&f)?)),
+            "--rx" => rx = Some(PathBuf::from(a.value(&f)?)),
+            "--log" => log = Some(PathBuf::from(a.value(&f)?)),
+            "--width" => cfg.width = a.num(&f)?,
+            "--poll-min-ms" => pmin = a.num(&f)?,
+            "--poll-max-ms" => pmax = a.num(&f)?,
+            "--max-file-size" => cfg.max_file_size = a.num(&f)?,
+            "--max-payload" => cfg.max_payload = check_payload(a.num(&f)?)?,
+            "--buffered-reads" => cfg.unbuffered_reads = false,
+            "--detach" => detach = true,
+            other => return Err(format!("desktop-agent: unknown option {other}")),
+        }
+    }
+    cfg.tx_path = tx.ok_or("desktop-agent: --tx is required")?;
+    cfg.rx_path = rx.ok_or("desktop-agent: --rx is required")?;
+    cfg.log_path = log;
+    if !(320..=8192).contains(&cfg.width) {
+        return Err("desktop-agent: --width must be within 320..=8192".into());
+    }
+    cfg.poll = PollConfig::adaptive(Duration::from_millis(pmin), Duration::from_millis(pmax));
+    if detach {
+        // `wsb exec` waits for the process it starts: re-launch without a
+        // console and return at once.
+        let args: Vec<String> = all.into_iter().filter(|x| x != "--detach").collect();
+        wsb_core::win::spawn_detached_self("desktop-agent", &args)
+            .map_err(|e| format!("cannot start the detached desktop agent: {e}"))?;
+        return Ok(0);
+    }
+    desktop_agent::run(cfg).map(|_| 0)
+}
+
+fn cmd_diag_guest(a: &mut Args) -> Result<i32, String> {
+    let (mut tx, mut rx) = (None, None);
+    while let Some(f) = a.next() {
+        match f.as_str() {
+            "--tx" => tx = Some(PathBuf::from(a.value(&f)?)),
+            "--rx" => rx = Some(PathBuf::from(a.value(&f)?)),
+            other => return Err(format!("diag-guest: unknown option {other}")),
+        }
+    }
+    fsprobe::run_guest(tx.ok_or("--tx required")?, rx.ok_or("--rx required")?).map(|_| 0)
+}
+
+fn cmd_bench_echo(a: &mut Args) -> Result<i32, String> {
+    let (mut input, mut output, mut poll) = (None, None, 1u64);
+    while let Some(f) = a.next() {
+        match f.as_str() {
+            "--in" => input = Some(PathBuf::from(a.value(&f)?)),
+            "--out" => output = Some(PathBuf::from(a.value(&f)?)),
+            "--poll-ms" => poll = a.num(&f)?,
+            other => return Err(format!("bench-echo: unknown option {other}")),
+        }
+    }
+    benchmark::run_echo(
+        &input.ok_or("--in required")?,
+        &output.ok_or("--out required")?,
+        PollConfig::fixed(Duration::from_millis(poll)),
+    )
+    .map(|_| 0)
+}

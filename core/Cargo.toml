@@ -1,0 +1,15 @@
+[package]
+name = "wsb-core"
+description = "Core of the wsb-bridge toolkit: protocol, file transport, host session and diagnostics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lib]
+name = "wsb_core"
+path = "src/lib.rs"
+
+[dependencies]
+windows-sys.workspace = true

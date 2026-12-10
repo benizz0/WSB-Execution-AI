@@ -1,0 +1,15 @@
+[package]
+name = "wsb-agent"
+description = "Guest agent of the wsb-bridge toolkit (runs inside Windows Sandbox)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wsb-agent"
+path = "src/main.rs"
+
+[dependencies]
+wsb-core.workspace = true
+windows-sys.workspace = true

@@ -1,0 +1,1333 @@
+//! Host side: session state, channel to the agent and the CLI commands
+//! (`start`, `status`, `exec`, `stop`).
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::windows::fs::FileExt;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use windows_sys::Win32::System::Threading::{
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+};
+
+use super::sandbox::{
+    self, GUEST_AGENT_EXE, GUEST_RX_DIR, GUEST_TX_DIR, ReadOnlyMap, SandboxOptions, SessionLayout,
+};
+use crate::protocol::{
+    DEFAULT_MAX_PAYLOAD, ErrorCode, ErrorPayload, ExecRequest, ExitReason, ExitStatus, Frame,
+    FrameReader, Hello, MAX_SUPPORTED_VERSION, MIN_SUPPORTED_VERSION, MessageType, ReadError,
+    SESSION_STREAM, write_frame,
+};
+use crate::transport::{
+    DEFAULT_MAX_FILE_SIZE, FileReader, FileWriter, G2H_FORMAT, H2G_FORMAT, PollConfig,
+    TransportError, create_transport_file,
+};
+use crate::win::{self, FileIdentity};
+
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// No frame at all from the agent on our stream for this long => agent lost.
+pub const PEER_SILENCE_LIMIT: Duration = Duration::from_secs(20);
+/// Extra time granted to the agent to report a remote timeout.
+const TIMEOUT_GRACE: Duration = Duration::from_secs(15);
+
+// CLI exit codes used by the bridge itself.
+pub const EXIT_BRIDGE_ERROR: i32 = 125;
+pub const EXIT_TIMEOUT: i32 = 124;
+pub const EXIT_SPAWN_FAILED: i32 = 127;
+pub const EXIT_CANCELLED: i32 = 130;
+
+/// Default size limit of the desktop transport files (screenshots are large;
+/// the host-to-guest file is sparse, the guest-to-host one grows with use).
+pub const DEFAULT_DESKTOP_MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    /// Sandbox started headless with `wsb start`, agent started with `wsb exec`.
+    Wsb,
+    /// `.wsb` file opened with WindowsSandbox.exe, agent started by LogonCommand.
+    Manual,
+    /// Agent running on the host itself. Testing only: commands run on the HOST.
+    Local,
+}
+
+impl SessionMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Wsb => "wsb",
+            Self::Manual => "manual",
+            Self::Local => "local",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "wsb" => Some(Self::Wsb),
+            "manual" => Some(Self::Manual),
+            "local" => Some(Self::Local),
+            _ => None,
+        }
+    }
+
+    pub fn is_sandbox(self) -> bool {
+        self != Self::Local
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session state (host-only file, never exposed to the sandbox)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct SessionState {
+    pub mode: SessionMode,
+    pub sandbox_id: String,
+    pub root: PathBuf,
+    pub tx_id: FileIdentity,
+    pub rx_id: FileIdentity,
+    pub max_file_size: u64,
+    pub max_payload: u32,
+    pub agent_pid: u32,
+    pub agent_info: String,
+    pub created: u64,
+    pub sandbox: SandboxOptions,
+    /// Desktop agent channel (`start --desktop`).
+    pub desktop: Option<DesktopState>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopState {
+    pub tx_id: FileIdentity,
+    pub rx_id: FileIdentity,
+    pub max_file_size: u64,
+    /// Width of the logical screen space.
+    pub width: u32,
+    pub agent_pid: u32,
+    pub agent_info: String,
+}
+
+fn state_path(home: &Path) -> PathBuf {
+    home.join("session.state")
+}
+
+fn fmt_id(i: FileIdentity) -> String {
+    format!("{:08x}:{:016x}", i.volume_serial, i.file_index)
+}
+
+fn parse_id(s: &str) -> Option<FileIdentity> {
+    let (a, b) = s.split_once(':')?;
+    Some(FileIdentity {
+        volume_serial: u32::from_str_radix(a, 16).ok()?,
+        file_index: u64::from_str_radix(b, 16).ok()?,
+    })
+}
+
+impl SessionState {
+    pub fn layout(&self) -> SessionLayout {
+        SessionLayout::new(self.root.clone())
+    }
+
+    pub fn save(&self, home: &Path) -> io::Result<()> {
+        let clean = |s: &str| -> String { s.chars().filter(|c| !c.is_control()).collect() };
+        let info = clean(&self.agent_info);
+        let mut text = format!(
+            "mode={}\nsandbox_id={}\nroot={}\ntx_id={}\nrx_id={}\nmax_file_size={}\nmax_payload={}\nagent_pid={}\nagent_info={}\ncreated={}\nnetwork={}\n",
+            self.mode.as_str(),
+            self.sandbox_id,
+            self.root.display(),
+            fmt_id(self.tx_id),
+            fmt_id(self.rx_id),
+            self.max_file_size,
+            self.max_payload,
+            self.agent_pid,
+            info,
+            self.created,
+            u8::from(self.sandbox.network)
+        );
+        // Windows paths cannot contain '|' or line breaks.
+        for m in &self.sandbox.read_only {
+            text.push_str(&format!("map_ro={}|{}\n", m.host.display(), m.guest));
+        }
+        if let Some(d) = &self.desktop {
+            text.push_str(&format!(
+                "desktop_tx_id={}\ndesktop_rx_id={}\ndesktop_max_file_size={}\ndesktop_width={}\ndesktop_pid={}\ndesktop_info={}\n",
+                fmt_id(d.tx_id),
+                fmt_id(d.rx_id),
+                d.max_file_size,
+                d.width,
+                d.agent_pid,
+                clean(&d.agent_info)
+            ));
+        }
+        let tmp = home.join("session.state.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(tmp, state_path(home))
+    }
+
+    pub fn load(home: &Path) -> Result<Option<Self>, String> {
+        let text = match fs::read_to_string(state_path(home)) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read session state: {e}")),
+        };
+        let get = |k: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
+                .map(str::to_owned)
+                .ok_or_else(|| format!("session state: missing {k}"))
+        };
+        let bad = |k: &str| format!("session state: invalid {k}");
+        Ok(Some(Self {
+            mode: SessionMode::parse(&get("mode")?).ok_or_else(|| bad("mode"))?,
+            sandbox_id: get("sandbox_id")?,
+            root: PathBuf::from(get("root")?),
+            tx_id: parse_id(&get("tx_id")?).ok_or_else(|| bad("tx_id"))?,
+            rx_id: parse_id(&get("rx_id")?).ok_or_else(|| bad("rx_id"))?,
+            max_file_size: get("max_file_size")?
+                .parse()
+                .map_err(|_| bad("max_file_size"))?,
+            max_payload: get("max_payload")?
+                .parse()
+                .map_err(|_| bad("max_payload"))?,
+            agent_pid: get("agent_pid")?.parse().map_err(|_| bad("agent_pid"))?,
+            agent_info: get("agent_info")?,
+            created: get("created")?.parse().map_err(|_| bad("created"))?,
+            sandbox: SandboxOptions {
+                network: get("network").is_ok_and(|v| v == "1"),
+                read_only: text
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("map_ro="))
+                    .map(|v| {
+                        let (h, g) = v.split_once('|').ok_or_else(|| bad("map_ro"))?;
+                        Ok(ReadOnlyMap {
+                            host: PathBuf::from(h),
+                            guest: g.to_string(),
+                        })
+                    })
+                    .collect::<Result<_, String>>()?,
+            },
+            desktop: match get("desktop_tx_id") {
+                Err(_) => None,
+                Ok(tx) => Some(DesktopState {
+                    tx_id: parse_id(&tx).ok_or_else(|| bad("desktop_tx_id"))?,
+                    rx_id: parse_id(&get("desktop_rx_id")?).ok_or_else(|| bad("desktop_rx_id"))?,
+                    max_file_size: get("desktop_max_file_size")?
+                        .parse()
+                        .map_err(|_| bad("desktop_max_file_size"))?,
+                    width: get("desktop_width")?
+                        .parse()
+                        .map_err(|_| bad("desktop_width"))?,
+                    agent_pid: get("desktop_pid")?
+                        .parse()
+                        .map_err(|_| bad("desktop_pid"))?,
+                    agent_info: get("desktop_info")?,
+                }),
+            },
+        }))
+    }
+
+    fn remove(home: &Path) {
+        let _ = fs::remove_file(state_path(home));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host channel
+// ---------------------------------------------------------------------------
+
+/// Which agent a channel talks to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelKind {
+    /// Process execution agent (SYSTEM): `tx\stream.bin`, `rx\stream.bin`.
+    Exec,
+    /// Desktop agent (user session): `tx\desktop.bin`, `rx\desktop.bin`.
+    Desktop,
+}
+
+struct ChannelFiles {
+    tx: PathBuf,
+    rx: PathBuf,
+    lock: PathBuf,
+    tx_id: FileIdentity,
+    rx_id: FileIdentity,
+    max_file_size: u64,
+}
+
+fn channel_files(state: &SessionState, kind: ChannelKind) -> Result<ChannelFiles, String> {
+    let l = state.layout();
+    Ok(match kind {
+        ChannelKind::Exec => ChannelFiles {
+            tx: l.tx_file(),
+            rx: l.rx_file(),
+            lock: l.lock_file(),
+            tx_id: state.tx_id,
+            rx_id: state.rx_id,
+            max_file_size: state.max_file_size,
+        },
+        ChannelKind::Desktop => {
+            let d = state
+                .desktop
+                .as_ref()
+                .ok_or("this session has no desktop agent (use `start --desktop`)")?;
+            ChannelFiles {
+                tx: l.desktop_tx_file(),
+                rx: l.desktop_rx_file(),
+                lock: l.desktop_lock_file(),
+                tx_id: d.tx_id,
+                rx_id: d.rx_id,
+                max_file_size: d.max_file_size,
+            }
+        }
+    })
+}
+
+/// Connection of one CLI process to the agent. Several CLI processes may be
+/// connected at the same time: writes to the host-to-guest file are
+/// serialized with a lock on `host.lock`, and each process filters the
+/// guest-to-host file by stream id.
+pub struct HostChannel {
+    pub state: SessionState,
+    writer: FileWriter,
+    lock: File,
+    pub frames: FrameReader,
+}
+
+// host.lock layout: [0..4] next stream id (u32 LE), [8..16] rx checkpoint (u64 LE)
+const LOCK_COUNTER: u64 = 0;
+const LOCK_CHECKPOINT: u64 = 8;
+
+impl HostChannel {
+    pub fn open(state: SessionState, poll: PollConfig) -> Result<Self, String> {
+        Self::open_kind(state, ChannelKind::Exec, poll)
+    }
+
+    pub fn open_kind(
+        state: SessionState,
+        kind: ChannelKind,
+        poll: PollConfig,
+    ) -> Result<Self, String> {
+        let files = channel_files(&state, kind)?;
+        let writer = FileWriter::open(
+            &files.tx,
+            H2G_FORMAT,
+            files.max_file_size,
+            false,
+            true, // several CLI processes append, serialized by the lock file
+            Some(files.tx_id),
+        )
+        .map_err(|e| format!("open host-to-guest file: {e}"))?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&files.lock)
+            .map_err(|e| format!("open {}: {e}", files.lock.display()))?;
+        let mut reader = FileReader::open(
+            &files.rx,
+            G2H_FORMAT,
+            poll,
+            files.max_file_size,
+            false,
+            Some(files.rx_id),
+        )
+        .map_err(|e| format!("open guest-to-host file: {e}"))?;
+        let mut ch_lock = LockGuard::new(&lock)?;
+        let checkpoint = ch_lock.read_u64(LOCK_CHECKPOINT)?;
+        drop(ch_lock);
+        reader.set_offset(checkpoint);
+        let frames = FrameReader::new(reader, state.max_payload);
+        Ok(Self {
+            state,
+            writer,
+            lock,
+            frames,
+        })
+    }
+
+    pub fn send(&mut self, frame: &Frame) -> Result<(), String> {
+        let _g = LockGuard::new(&self.lock)?;
+        write_frame(&mut self.writer, frame, self.state.max_payload).map_err(|e| e.to_string())
+    }
+
+    pub fn alloc_stream(&mut self) -> Result<u32, String> {
+        let mut g = LockGuard::new(&self.lock)?;
+        let mut id = g.read_u64(LOCK_COUNTER)? as u32;
+        if id == 0 {
+            id = 1;
+        }
+        let next = id.checked_add(1).ok_or("stream ids exhausted")?;
+        g.write_u64(LOCK_COUNTER, next as u64)?;
+        Ok(id)
+    }
+
+    /// Remember a frame boundary so that later CLI processes do not rescan
+    /// the whole guest-to-host file.
+    pub fn save_checkpoint(&mut self) {
+        if let Some(off) = self.frames.boundary_offset()
+            && let Ok(mut g) = LockGuard::new(&self.lock)
+            && let Ok(cur) = g.read_u64(LOCK_CHECKPOINT)
+            && off > cur
+        {
+            let _ = g.write_u64(LOCK_CHECKPOINT, off);
+        }
+    }
+}
+
+struct LockGuard<'a>(&'a File);
+
+impl<'a> LockGuard<'a> {
+    fn new(f: &'a File) -> Result<Self, String> {
+        f.lock().map_err(|e| format!("lock host.lock: {e}"))?;
+        Ok(Self(f))
+    }
+    fn read_u64(&mut self, off: u64) -> Result<u64, String> {
+        let mut b = [0u8; 8];
+        let n = self.0.seek_read(&mut b, off).map_err(|e| e.to_string())?;
+        if n < 8 {
+            return Ok(0);
+        }
+        Ok(u64::from_le_bytes(b))
+    }
+    fn write_u64(&mut self, off: u64, v: u64) -> Result<(), String> {
+        self.0
+            .seek_write(&v.to_le_bytes(), off)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for LockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stream execution
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub enum StreamError {
+    /// Local deadline expired without an Exit from the agent.
+    Timeout,
+    /// Ctrl-C: the remote process was asked to stop.
+    Cancelled,
+    AgentLost(String),
+    Bridge(String),
+}
+
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => write!(f, "timed out waiting for the remote process"),
+            Self::Cancelled => write!(f, "cancelled"),
+            Self::AgentLost(w) => write!(f, "agent not responding: {w}"),
+            Self::Bridge(w) => write!(f, "bridge error: {w}"),
+        }
+    }
+}
+
+pub struct StreamOptions<'a> {
+    pub request: ExecRequest,
+    /// Chunks to send to the remote stdin; `None` closes stdin immediately.
+    pub stdin: Option<mpsc::Receiver<Option<Vec<u8>>>>,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+/// Run one remote process and forward its output to `on_output`.
+pub fn run_stream(
+    ch: &mut HostChannel,
+    opts: StreamOptions<'_>,
+    on_output: &mut dyn FnMut(MessageType, &[u8]),
+) -> Result<ExitStatus, StreamError> {
+    let sid = ch.alloc_stream().map_err(StreamError::Bridge)?;
+    let timeout_ms = opts.request.timeout_ms;
+    ch.send(&Frame::new(MessageType::Exec, sid, opts.request.encode()))
+        .map_err(StreamError::Bridge)?;
+    // Immediate heartbeat: its echo proves the agent is alive.
+    ch.send(&Frame::empty(MessageType::Heartbeat, sid))
+        .map_err(StreamError::Bridge)?;
+    let mut stdin = opts.stdin;
+    if stdin.is_none() {
+        ch.send(&Frame::empty(MessageType::StdinEof, sid))
+            .map_err(StreamError::Bridge)?;
+    }
+
+    let start = Instant::now();
+    let local_deadline =
+        (timeout_ms > 0).then(|| start + Duration::from_millis(timeout_ms as u64) + TIMEOUT_GRACE);
+    let mut last_peer = start;
+    let mut next_hb = start + HEARTBEAT_INTERVAL;
+    let mut kill_sent: Option<Instant> = None;
+    let mut cancelled = false;
+
+    let result = loop {
+        let now = Instant::now();
+        if !cancelled && opts.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            cancelled = true;
+        }
+        let must_kill = cancelled || local_deadline.is_some_and(|d| now >= d);
+        if must_kill && kill_sent.is_none() {
+            let _ = ch.send(&Frame::empty(MessageType::Kill, sid));
+            kill_sent = Some(now);
+        }
+        if let Some(t) = kill_sent
+            && now.duration_since(t) > Duration::from_secs(5)
+        {
+            break Err(if cancelled {
+                StreamError::Cancelled
+            } else {
+                StreamError::Timeout
+            });
+        }
+        if let Some(rx) = &stdin {
+            loop {
+                match rx.try_recv() {
+                    Ok(Some(chunk)) => {
+                        if let Err(e) = ch.send(&Frame::new(MessageType::Stdin, sid, chunk)) {
+                            eprintln!("wsb-bridge: cannot forward stdin: {e}");
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                        let _ = ch.send(&Frame::empty(MessageType::StdinEof, sid));
+                        stdin = None;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if now >= next_hb {
+            if let Err(e) = ch.send(&Frame::empty(MessageType::Heartbeat, sid)) {
+                break Err(StreamError::Bridge(e));
+            }
+            next_hb = now + HEARTBEAT_INTERVAL;
+        }
+        if now.duration_since(last_peer) > PEER_SILENCE_LIMIT {
+            break Err(StreamError::AgentLost(format!(
+                "no answer for {}s",
+                PEER_SILENCE_LIMIT.as_secs()
+            )));
+        }
+
+        let wait = if stdin.is_some() { 20 } else { 200 };
+        match ch
+            .frames
+            .read_frame(Some(Instant::now() + Duration::from_millis(wait)), None)
+        {
+            Ok(f) if f.stream_id == sid => {
+                last_peer = Instant::now();
+                match f.msg_type {
+                    MessageType::Stdout | MessageType::Stderr => on_output(f.msg_type, &f.payload),
+                    MessageType::Exit => match ExitStatus::decode(&f.payload) {
+                        Ok(st) => break Ok(st),
+                        Err(e) => break Err(StreamError::Bridge(format!("bad Exit payload: {e}"))),
+                    },
+                    MessageType::Error => {
+                        let e = ErrorPayload::decode(&f.payload)
+                            .map(|p| format!("{:?}: {}", p.code, p.message))
+                            .unwrap_or_else(|e| e.to_string());
+                        eprintln!("wsb-bridge: remote error: {}", sanitize_line(&e));
+                    }
+                    MessageType::Heartbeat => {}
+                    other => {
+                        break Err(StreamError::Bridge(format!(
+                            "unexpected {other:?} frame from agent"
+                        )));
+                    }
+                }
+            }
+            Ok(f) if f.stream_id == SESSION_STREAM && f.msg_type == MessageType::Shutdown => {
+                break Err(StreamError::AgentLost("agent shut down".into()));
+            }
+            Ok(f) if f.stream_id == SESSION_STREAM && f.msg_type == MessageType::Error => {
+                if let Ok(p) = ErrorPayload::decode(&f.payload)
+                    && p.code == ErrorCode::TransportLimit
+                {
+                    break Err(StreamError::Bridge(format!(
+                        "{}; stop and restart the session",
+                        sanitize_line(&p.message)
+                    )));
+                }
+            }
+            Ok(_) => {} // another client's stream
+            Err(e) if e.is_timeout() => {}
+            Err(ReadError::Frame(e)) => {
+                break Err(StreamError::Bridge(format!(
+                    "corrupt guest-to-host stream ({e}); stop the session"
+                )));
+            }
+            Err(e) => break Err(StreamError::Bridge(e.to_string())),
+        }
+    };
+    ch.save_checkpoint();
+    match result {
+        Ok(st) if cancelled => {
+            let _ = st;
+            Err(StreamError::Cancelled)
+        }
+        r => r,
+    }
+}
+
+/// Send a heartbeat with `payload` on a fresh stream and wait for its echo.
+pub fn ping(ch: &mut HostChannel, payload: &[u8], timeout: Duration) -> Result<Duration, String> {
+    let sid = ch.alloc_stream()?;
+    ping_on(ch, sid, payload, timeout)
+}
+
+pub fn ping_on(
+    ch: &mut HostChannel,
+    sid: u32,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<Duration, String> {
+    let t0 = Instant::now();
+    ch.send(&Frame::new(MessageType::Heartbeat, sid, payload.to_vec()))?;
+    let deadline = t0 + timeout;
+    loop {
+        match ch.frames.read_frame(Some(deadline), None) {
+            Ok(f) if f.stream_id == sid && f.msg_type == MessageType::Heartbeat => {
+                if f.payload != payload {
+                    return Err("heartbeat echo mismatch".into());
+                }
+                return Ok(t0.elapsed());
+            }
+            Ok(_) => {}
+            Err(e) if e.is_timeout() => return Err("no heartbeat answer (timeout)".into()),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal output sanitization
+// ---------------------------------------------------------------------------
+
+/// Neutralize control characters (ESC, C0, DEL, UTF-8 encoded C1) so that a
+/// sandboxed process cannot drive the host terminal with escape sequences.
+pub fn sanitize_terminal(data: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < data.len() {
+        let b = data[i];
+        match b {
+            b'\n' | b'\r' | b'\t' => out.push(b),
+            0x00..=0x1f => {
+                out.push(b'^');
+                out.push(b + 0x40);
+            }
+            0x7f => out.extend_from_slice(b"^?"),
+            0xc2 if matches!(data.get(i + 1), Some(0x80..=0x9f)) => {
+                out.extend_from_slice(b"^?");
+                i += 1;
+            }
+            _ => out.push(b),
+        }
+        i += 1;
+    }
+}
+
+pub(crate) fn sanitize_line(s: &str) -> String {
+    let mut v = Vec::new();
+    sanitize_terminal(s.as_bytes(), &mut v);
+    String::from_utf8_lossy(&v).into_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct StartOptions {
+    pub mode: SessionMode,
+    /// Manual mode: open the `.wsb` file automatically.
+    pub launch: bool,
+    pub agent_poll: PollConfig,
+    pub max_file_size: u64,
+    pub max_payload: u32,
+    pub handshake_timeout: Duration,
+    /// Agent kills a process whose client sent no heartbeat for this long.
+    pub client_timeout: Duration,
+    /// Enable networking in the sandbox (`--network`).
+    pub network: bool,
+    /// Extra host folders to expose read-only (`--map-ro`).
+    pub map_ro: Vec<PathBuf>,
+    /// Start the desktop agent (screen capture and input, `--desktop`).
+    pub desktop: bool,
+    pub desktop_width: u32,
+    pub desktop_max_file_size: u64,
+}
+
+impl Default for StartOptions {
+    fn default() -> Self {
+        Self {
+            mode: SessionMode::Wsb,
+            launch: true,
+            agent_poll: PollConfig::default(),
+            max_file_size: DEFAULT_MAX_FILE_SIZE,
+            max_payload: DEFAULT_MAX_PAYLOAD,
+            handshake_timeout: Duration::from_secs(120),
+            client_timeout: Duration::from_secs(30),
+            network: false,
+            map_ro: Vec::new(),
+            desktop: false,
+            desktop_width: crate::protocol::desktop::DEFAULT_DESKTOP_WIDTH,
+            desktop_max_file_size: DEFAULT_DESKTOP_MAX_FILE_SIZE,
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn agent_args(opts: &StartOptions, tx: &str, rx: &str, log: &str, poweroff: bool) -> String {
+    let mut a = format!(
+        "agent --tx \"{tx}\" --rx \"{rx}\" --log \"{log}\" --poll-min-ms {} --poll-max-ms {} --max-file-size {} --max-payload {} --client-timeout {}",
+        opts.agent_poll.min.as_millis(),
+        opts.agent_poll.max.as_millis(),
+        opts.max_file_size,
+        opts.max_payload,
+        opts.client_timeout.as_secs()
+    );
+    if poweroff {
+        a.push_str(" --poweroff-on-shutdown");
+    }
+    a
+}
+
+/// Is the recorded session still usable?
+fn session_alive(st: &SessionState) -> bool {
+    match st.mode {
+        SessionMode::Wsb => sandbox::wsb_is_running(&st.sandbox_id).unwrap_or(false),
+        _ => HostChannel::open(st.clone(), PollConfig::default())
+            .and_then(|mut ch| ping(&mut ch, b"alive?", Duration::from_secs(3)))
+            .is_ok(),
+    }
+}
+
+pub fn start(opts: StartOptions) -> Result<(), String> {
+    // Long-lived children (local agent, wsb.exe helpers) must not keep our
+    // output pipes open.
+    win::disable_std_handle_inheritance();
+    let home = sandbox::home_dir().map_err(|e| format!("cannot prepare home directory: {e}"))?;
+    if let Some(st) = SessionState::load(&home)? {
+        if session_alive(&st) {
+            return Err(format!(
+                "a session is already active ({}); run `wsb-toolkit stop` first",
+                st.root.display()
+            ));
+        }
+        eprintln!("wsb-bridge: removing stale session {}", st.root.display());
+        if let Err(e) = teardown(&home, &st, false) {
+            return Err(format!("cannot remove stale session: {e}"));
+        }
+    }
+    if opts.mode == SessionMode::Local && (opts.network || !opts.map_ro.is_empty()) {
+        return Err("--network and --map-ro need a sandbox (not available with --local)".into());
+    }
+    if opts.desktop && opts.mode != SessionMode::Wsb {
+        return Err("--desktop needs the default wsb.exe mode (not --manual or --local)".into());
+    }
+    let sandbox_opts = SandboxOptions {
+        network: opts.network,
+        read_only: sandbox::resolve_read_only_maps(&opts.map_ro, &home)?,
+    };
+    if opts.network {
+        eprintln!(
+            "wsb-bridge: WARNING: networking ENABLED in the sandbox (it can reach the network and possibly host services)"
+        );
+    }
+    if opts.mode == SessionMode::Wsb && !sandbox::wsb_available() {
+        return Err(
+            "wsb.exe (Windows Sandbox CLI) not found; use `start --manual` to open the generated .wsb file"
+                .into(),
+        );
+    }
+
+    let layout = SessionLayout::create(&home, "s").map_err(|e| format!("create session: {e}"))?;
+    #[allow(clippy::type_complexity)]
+    let prepared = (|| -> Result<(FileIdentity, FileIdentity, Option<DesktopState>), String> {
+        layout
+            .install_agent()
+            .map_err(|e| format!("copy agent: {e}"))?;
+        let (tx_id, rx_id) = create_channel_files(
+            &layout.tx_file(),
+            &layout.rx_file(),
+            &layout.lock_file(),
+            opts.max_file_size,
+            opts.max_payload,
+        )?;
+        let desktop = if opts.desktop {
+            let (tx_id, rx_id) = create_channel_files(
+                &layout.desktop_tx_file(),
+                &layout.desktop_rx_file(),
+                &layout.desktop_lock_file(),
+                opts.desktop_max_file_size,
+                opts.max_payload,
+            )?;
+            Some(DesktopState {
+                tx_id,
+                rx_id,
+                max_file_size: opts.desktop_max_file_size,
+                width: opts.desktop_width,
+                agent_pid: 0,
+                agent_info: String::new(),
+            })
+        } else {
+            None
+        };
+        let guest_args = agent_args(
+            &opts,
+            &format!(r"{GUEST_TX_DIR}\{}", sandbox::STREAM_FILE),
+            &format!(r"{GUEST_RX_DIR}\{}", sandbox::STREAM_FILE),
+            &format!(r"{GUEST_RX_DIR}\{}", sandbox::AGENT_LOG),
+            true,
+        );
+        let logon = format!("\"{GUEST_AGENT_EXE}\" {guest_args}");
+        fs::write(
+            layout.wsb_file(),
+            sandbox::sandbox_config_xml(&layout, &sandbox_opts, Some(&logon)),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok((tx_id, rx_id, desktop))
+    })();
+    let (tx_id, rx_id, desktop) = match prepared {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = sandbox::cleanup_session(&layout, Duration::ZERO);
+            return Err(e);
+        }
+    };
+
+    let mut state = SessionState {
+        mode: opts.mode,
+        sandbox_id: String::new(),
+        root: layout.root.clone(),
+        tx_id,
+        rx_id,
+        max_file_size: opts.max_file_size,
+        max_payload: opts.max_payload,
+        agent_pid: 0,
+        agent_info: String::new(),
+        created: unix_now(),
+        sandbox: sandbox_opts.clone(),
+        desktop,
+    };
+
+    let launched = (|| -> Result<(), String> {
+        match opts.mode {
+            SessionMode::Wsb => {
+                let t = Instant::now();
+                let id =
+                    sandbox::wsb_start(&sandbox::sandbox_config_xml(&layout, &sandbox_opts, None))?;
+                eprintln!(
+                    "wsb-bridge: sandbox {id} started in {:.1}s",
+                    t.elapsed().as_secs_f64()
+                );
+                state.sandbox_id = id.clone();
+                state.save(&home).map_err(|e| e.to_string())?;
+                let args = agent_args(
+                    &opts,
+                    &format!(r"{GUEST_TX_DIR}\{}", sandbox::STREAM_FILE),
+                    &format!(r"{GUEST_RX_DIR}\{}", sandbox::STREAM_FILE),
+                    &format!(r"{GUEST_RX_DIR}\{}", sandbox::AGENT_LOG),
+                    false,
+                );
+                sandbox::wsb_spawn_detached(&id, GUEST_AGENT_EXE, &args)
+            }
+            SessionMode::Manual => {
+                state.save(&home).map_err(|e| e.to_string())?;
+                if opts.launch {
+                    sandbox::launch_wsb_file(&layout.wsb_file())
+                        .map_err(|e| format!("cannot launch WindowsSandbox.exe: {e}"))?;
+                    eprintln!("wsb-bridge: opened {}", layout.wsb_file().display());
+                } else {
+                    eprintln!(
+                        "wsb-bridge: open this file to start the sandbox: {}",
+                        layout.wsb_file().display()
+                    );
+                }
+                Ok(())
+            }
+            SessionMode::Local => {
+                state.save(&home).map_err(|e| e.to_string())?;
+                eprintln!(
+                    "wsb-bridge: WARNING: local test mode, commands will run ON THE HOST, not in a sandbox"
+                );
+                let args = vec![
+                    "agent".to_string(),
+                    "--tx".into(),
+                    layout.tx_file().to_string_lossy().into_owned(),
+                    "--rx".into(),
+                    layout.rx_file().to_string_lossy().into_owned(),
+                    "--log".into(),
+                    layout.agent_log().to_string_lossy().into_owned(),
+                    "--poll-min-ms".into(),
+                    opts.agent_poll.min.as_millis().to_string(),
+                    "--poll-max-ms".into(),
+                    opts.agent_poll.max.as_millis().to_string(),
+                    "--max-file-size".into(),
+                    opts.max_file_size.to_string(),
+                    "--max-payload".into(),
+                    opts.max_payload.to_string(),
+                    "--client-timeout".into(),
+                    opts.client_timeout.as_secs().to_string(),
+                ];
+                Command::new(layout.agent_exe())
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| format!("cannot start local agent: {e}"))
+            }
+        }
+    })();
+
+    let ready = launched
+        .and_then(|_| wait_handshake(&state, ChannelKind::Exec, opts.handshake_timeout))
+        .and_then(|hello| {
+            state.agent_pid = hello.pid;
+            state.agent_info = hello.info.clone();
+            state.save(&home).map_err(|e| e.to_string())?;
+            let desktop = if state.desktop.is_some() {
+                Some(super::desktop::bring_up(&home, &mut state)?)
+            } else {
+                None
+            };
+            Ok((hello, desktop))
+        });
+    match ready {
+        Ok((hello, desktop)) => {
+            println!("session: {}", layout.root.display());
+            match state.mode {
+                SessionMode::Wsb => println!("sandbox id: {}", state.sandbox_id),
+                m => println!("mode: {}", m.as_str()),
+            }
+            println!(
+                "agent: pid {} protocol v{} {}",
+                hello.pid,
+                hello.selected_version,
+                sanitize_line(&hello.info)
+            );
+            if state.mode.is_sandbox() {
+                print_sandbox_options(&state.sandbox);
+            }
+            if let Some(d) = desktop {
+                println!("desktop: {d}");
+            }
+            println!("status: ready");
+            Ok(())
+        }
+        Err(e) => {
+            for (name, path) in [
+                ("agent", layout.agent_log()),
+                ("desktop agent", layout.desktop_log()),
+            ] {
+                let log = fs::read(path).unwrap_or_default();
+                if !log.is_empty() {
+                    eprintln!("--- {name} log ---");
+                    let tail = &log[log.len().saturating_sub(4096)..];
+                    eprintln!("{}", sanitize_line(&String::from_utf8_lossy(tail)));
+                }
+            }
+            eprintln!("wsb-bridge: start failed, cleaning up");
+            if let Err(c) = teardown(&home, &state, false) {
+                eprintln!("wsb-bridge: cleanup incomplete: {c}");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Create a transport file pair and its lock file, and write the host Hello.
+fn create_channel_files(
+    tx: &Path,
+    rx: &Path,
+    lock: &Path,
+    max_file_size: u64,
+    max_payload: u32,
+) -> Result<(FileIdentity, FileIdentity), String> {
+    let tx_id = create_transport_file(tx, H2G_FORMAT, max_file_size).map_err(|e| e.to_string())?;
+    let rx_id = create_transport_file(rx, G2H_FORMAT, max_file_size).map_err(|e| e.to_string())?;
+    fs::write(lock, [0u8; 16]).map_err(|e| e.to_string())?;
+    let mut w = FileWriter::open(tx, H2G_FORMAT, max_file_size, false, true, Some(tx_id))
+        .map_err(|e| e.to_string())?;
+    let hello = Hello {
+        min_version: MIN_SUPPORTED_VERSION,
+        max_version: MAX_SUPPORTED_VERSION,
+        selected_version: 0,
+        pid: std::process::id(),
+        max_payload,
+        info: format!("host wsb-bridge {}", env!("CARGO_PKG_VERSION")),
+    };
+    write_frame(
+        &mut w,
+        &Frame::new(MessageType::Hello, SESSION_STREAM, hello.encode()),
+        max_payload,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((tx_id, rx_id))
+}
+
+/// Value of the `build=` field of an agent's hello info (`key=value;...`).
+pub fn hello_build_id(info: &str) -> Option<&str> {
+    info.split(';').find_map(|kv| kv.strip_prefix("build="))
+}
+
+/// The host and the agent must come from the same sources: the agent is a
+/// separate executable copied from next to the host one, so a stale or
+/// foreign copy is refused here.
+pub fn check_agent_build(info: &str) -> Result<(), String> {
+    match hello_build_id(info) {
+        Some(id) if id == crate::BUILD_ID => Ok(()),
+        Some(id) => Err(format!(
+            "agent build {} does not match host build {}; use the {} built with this host",
+            sanitize_line(id),
+            crate::BUILD_ID,
+            crate::AGENT_EXE_NAME
+        )),
+        None => Err(format!(
+            "agent did not report its build; use the {} built with this host",
+            crate::AGENT_EXE_NAME
+        )),
+    }
+}
+
+pub fn wait_handshake(
+    state: &SessionState,
+    kind: ChannelKind,
+    timeout: Duration,
+) -> Result<Hello, String> {
+    let files = channel_files(state, kind)?;
+    let reader = FileReader::open(
+        &files.rx,
+        G2H_FORMAT,
+        PollConfig::adaptive(Duration::from_millis(5), Duration::from_millis(100)),
+        files.max_file_size,
+        false,
+        Some(files.rx_id),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut frames = FrameReader::new(reader, state.max_payload);
+    let deadline = Instant::now() + timeout;
+    let f = frames
+        .read_frame(Some(deadline), Some(win::ctrl_c_flag()))
+        .map_err(|e| match e {
+            ReadError::Transport(TransportError::TimedOut) => {
+                format!("agent did not answer within {}s", timeout.as_secs())
+            }
+            e => format!("waiting for agent hello: {e}"),
+        })?;
+    match f.msg_type {
+        MessageType::Hello if f.stream_id == SESSION_STREAM => {
+            let h = Hello::decode(&f.payload).map_err(|e| e.to_string())?;
+            if !(MIN_SUPPORTED_VERSION..=MAX_SUPPORTED_VERSION).contains(&h.selected_version) {
+                return Err(format!(
+                    "agent selected unsupported version {}",
+                    h.selected_version
+                ));
+            }
+            check_agent_build(&h.info)?;
+            Ok(h)
+        }
+        MessageType::Error => {
+            let p = ErrorPayload::decode(&f.payload).map_err(|e| e.to_string())?;
+            Err(format!(
+                "agent refused the session: {}",
+                sanitize_line(&p.message)
+            ))
+        }
+        t => Err(format!("unexpected first frame from agent: {t:?}")),
+    }
+}
+
+/// Stop the agent and the sandbox, then delete the session directory.
+fn teardown(home: &Path, st: &SessionState, graceful: bool) -> Result<(), String> {
+    if graceful && st.desktop.is_some() {
+        let acked = HostChannel::open_kind(st.clone(), ChannelKind::Desktop, PollConfig::default())
+            .and_then(|mut ch| shutdown_agent(&mut ch, Duration::from_secs(5)))
+            .unwrap_or(false);
+        eprintln!(
+            "wsb-bridge: desktop agent shutdown {}",
+            if acked {
+                "acknowledged"
+            } else {
+                "not acknowledged"
+            }
+        );
+    }
+    let mut acked = false;
+    if graceful && let Ok(mut ch) = HostChannel::open(st.clone(), PollConfig::default()) {
+        acked = shutdown_agent(&mut ch, Duration::from_secs(10)).unwrap_or(false);
+        eprintln!(
+            "wsb-bridge: agent shutdown {}",
+            if acked {
+                "acknowledged"
+            } else {
+                "not acknowledged"
+            }
+        );
+    }
+    match st.mode {
+        SessionMode::Wsb if !st.sandbox_id.is_empty() => {
+            sandbox::wsb_stop(&st.sandbox_id, Duration::from_secs(60))?;
+            eprintln!("wsb-bridge: sandbox {} stopped", st.sandbox_id);
+        }
+        SessionMode::Manual if acked => {
+            eprintln!("wsb-bridge: agent is powering off the sandbox window");
+        }
+        SessionMode::Manual => {
+            eprintln!("wsb-bridge: close the Windows Sandbox window if it is still open");
+        }
+        _ => {}
+    }
+    let retry = if st.mode == SessionMode::Manual {
+        120
+    } else {
+        30
+    };
+    sandbox::cleanup_session(&st.layout(), Duration::from_secs(retry))?;
+    SessionState::remove(home);
+    Ok(())
+}
+
+/// Send Shutdown and wait for its echo.
+fn shutdown_agent(ch: &mut HostChannel, wait: Duration) -> Result<bool, String> {
+    ch.send(&Frame::empty(MessageType::Shutdown, SESSION_STREAM))?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match ch.frames.read_frame(Some(deadline), None) {
+            Ok(f) if f.stream_id == SESSION_STREAM && f.msg_type == MessageType::Shutdown => {
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(_) => return Ok(false),
+        }
+    }
+}
+
+pub fn stop() -> Result<(), String> {
+    let home = sandbox::home_dir().map_err(|e| e.to_string())?;
+    let st = SessionState::load(&home)?.ok_or("no active session")?;
+    teardown(&home, &st, true)?;
+    println!("session stopped and cleaned up");
+    Ok(())
+}
+
+pub fn load_session() -> Result<SessionState, String> {
+    let home = sandbox::home_dir().map_err(|e| e.to_string())?;
+    SessionState::load(&home)?.ok_or_else(|| "no active session; run `wsb-toolkit start`".into())
+}
+
+fn print_sandbox_options(o: &SandboxOptions) {
+    println!(
+        "network: {}",
+        if o.network { "ENABLED" } else { "disabled" }
+    );
+    for m in &o.read_only {
+        println!("mapped read-only: {} -> {}", m.host.display(), m.guest);
+    }
+}
+
+pub fn status() -> Result<bool, String> {
+    let st = load_session()?;
+    println!("session: {}", st.root.display());
+    println!("mode: {}", st.mode.as_str());
+    if st.mode == SessionMode::Wsb {
+        let running = sandbox::wsb_is_running(&st.sandbox_id)?;
+        println!(
+            "sandbox: {} ({})",
+            st.sandbox_id,
+            if running { "running" } else { "NOT RUNNING" }
+        );
+        if !running {
+            return Ok(false);
+        }
+    }
+    println!(
+        "agent: pid {} {}",
+        st.agent_pid,
+        sanitize_line(&st.agent_info)
+    );
+    if st.mode.is_sandbox() {
+        print_sandbox_options(&st.sandbox);
+    }
+    let layout = st.layout();
+    let tx_used = FileReader::open(
+        &layout.tx_file(),
+        H2G_FORMAT,
+        PollConfig::default(),
+        st.max_file_size,
+        false,
+        Some(st.tx_id),
+    )
+    .and_then(|mut r| r.committed())
+    .ok()
+    .flatten();
+    let rx_used = fs::metadata(layout.rx_file()).map(|m| m.len()).ok();
+    let show = |v: Option<u64>| v.map(|n| format!("{n} B")).unwrap_or_else(|| "?".into());
+    println!(
+        "transport: host->guest {}, guest->host {} (limit {} B each)",
+        show(tx_used),
+        show(rx_used),
+        st.max_file_size
+    );
+    let desktop_ok = if st.desktop.is_some() {
+        super::desktop::print_status(&st)
+    } else {
+        true
+    };
+    let mut ch = HostChannel::open(st, PollConfig::default())?;
+    let r = ping(&mut ch, b"status", Duration::from_secs(5));
+    ch.save_checkpoint();
+    match r {
+        Ok(rtt) => {
+            println!("heartbeat: ok (rtt {:.2} ms)", rtt.as_secs_f64() * 1e3);
+            Ok(desktop_ok)
+        }
+        Err(e) => {
+            println!("heartbeat: FAILED ({e})");
+            Ok(false)
+        }
+    }
+}
+
+pub struct ExecCliOptions {
+    pub request: ExecRequest,
+    pub forward_stdin: bool,
+    pub raw_output: bool,
+}
+
+/// `exec` command. Returns the process exit code for the CLI.
+pub fn exec(opts: ExecCliOptions) -> i32 {
+    let st = match load_session() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("wsb-bridge: {e}");
+            return EXIT_BRIDGE_ERROR;
+        }
+    };
+    let mut ch = match HostChannel::open(st, PollConfig::default()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("wsb-bridge: {e}");
+            return EXIT_BRIDGE_ERROR;
+        }
+    };
+    win::install_ctrl_c_handler();
+
+    let stdin = opts.forward_stdin.then(|| {
+        let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
+        std::thread::spawn(move || {
+            let mut input = io::stdin().lock();
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                match input.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(None);
+                        break;
+                    }
+                    Ok(n) => {
+                        if tx.send(Some(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        rx
+    });
+
+    let sanitize_out = !opts.raw_output && io::stdout().is_terminal();
+    let sanitize_err = !opts.raw_output && io::stderr().is_terminal();
+    let mut scratch = Vec::new();
+    let mut on_output = |t: MessageType, data: &[u8]| {
+        let (sanitize, w): (bool, &mut dyn Write) = if t == MessageType::Stdout {
+            (sanitize_out, &mut io::stdout())
+        } else {
+            (sanitize_err, &mut io::stderr())
+        };
+        if sanitize {
+            scratch.clear();
+            sanitize_terminal(data, &mut scratch);
+            let _ = w.write_all(&scratch);
+        } else {
+            let _ = w.write_all(data);
+        }
+        let _ = w.flush();
+    };
+    let res = run_stream(
+        &mut ch,
+        StreamOptions {
+            request: opts.request,
+            stdin,
+            cancel: Some(win::ctrl_c_flag()),
+        },
+        &mut on_output,
+    );
+    match res {
+        Ok(st) => match st.reason {
+            ExitReason::Exited => st.code,
+            ExitReason::TimedOut => {
+                eprintln!("wsb-bridge: remote process killed: timeout expired");
+                EXIT_TIMEOUT
+            }
+            ExitReason::Killed => {
+                eprintln!("wsb-bridge: remote process killed");
+                EXIT_CANCELLED
+            }
+            ExitReason::SpawnFailed => {
+                eprintln!("wsb-bridge: remote process could not be started");
+                EXIT_SPAWN_FAILED
+            }
+            r => {
+                eprintln!("wsb-bridge: remote process stopped ({r:?})");
+                EXIT_BRIDGE_ERROR
+            }
+        },
+        Err(StreamError::Timeout) => {
+            eprintln!("wsb-bridge: {}", StreamError::Timeout);
+            EXIT_TIMEOUT
+        }
+        Err(StreamError::Cancelled) => {
+            eprintln!("wsb-bridge: cancelled");
+            EXIT_CANCELLED
+        }
+        Err(e) => {
+            eprintln!("wsb-bridge: {e}");
+            EXIT_BRIDGE_ERROR
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_escape_sequences() {
+        let mut out = Vec::new();
+        sanitize_terminal(b"ok\x1b[2J\r\n\x07\tz\x7f\xc2\x9bx\xc3\xa9", &mut out);
+        assert_eq!(out, b"ok^[[2J\r\n^G\tz^?^?x\xc3\xa9");
+    }
+
+    #[test]
+    fn identity_round_trip() {
+        let i = FileIdentity {
+            volume_serial: 0xdeadbeef,
+            file_index: 0x0123456789abcdef,
+        };
+        assert_eq!(parse_id(&fmt_id(i)), Some(i));
+    }
+}
