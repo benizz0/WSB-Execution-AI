@@ -406,6 +406,9 @@ de placer un modèle entre l'utilisateur et la sandbox.
    workspace passent ; en vraie sandbox `tests/sandbox/acceptance.ps1`
    15/15, `robustness.ps1` 6/6 (après correction de la capture du code de
    sortie dans le script sous Windows PowerShell 5.1), `desktop.ps1` 25/25.
+   Relancés le 2026-12-10, sorties gardées dans `tests/sandbox/reference/` :
+   acceptance 15 PASS, robustness 6 PASS, desktop 24 PASS plus une ligne
+   INFO, aucun FAIL.
 2. **Durcissement dans les nouveaux crates (manques P0 1, 2, 3, 12) :**
    rotation, garde disque, transfert de fichiers, scénarios sandbox
    manquants. Terminé quand les scripts de `tests/sandbox/` et les nouveaux
