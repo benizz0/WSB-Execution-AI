@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  build-test:
+    name: fmt, clippy, test, release build
+    # Host tests and --local integration only. Tests that need a real
+    # Windows Sandbox run on a dedicated runner (see issue #2).
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain*') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+      - name: Release build (static CRT)
+        run: cargo build --workspace --release --locked
+
+      - name: Check no C runtime DLL import
+        run: ./tools/check-imports.ps1 target/release/wsb-toolkit.exe target/release/wsb-agent.exe
+
+      - name: Versions
+        run: |
+          ./target/release/wsb-toolkit.exe --version
+          ./target/release/wsb-agent.exe --version
+
+      - name: Upload executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: wsb-exe-${{ github.sha }}
+          path: |
+            target/release/wsb-toolkit.exe
+            target/release/wsb-agent.exe
+          if-no-files-found: error
+          retention-days: 14

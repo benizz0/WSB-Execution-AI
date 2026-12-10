@@ -19,6 +19,9 @@ try {
     }
     cargo build --workspace --release
     if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+    & (Join-Path $PSScriptRoot 'check-imports.ps1') `
+        target\release\wsb-toolkit.exe target\release\wsb-agent.exe
+    if ($LASTEXITCODE -ne 0) { throw 'C runtime DLL import found' }
 } finally {
     Pop-Location
 }
