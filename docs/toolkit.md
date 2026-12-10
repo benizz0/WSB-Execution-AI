@@ -291,7 +291,7 @@ Each item is a known limit of the POC, with a proposed fix. Priority:
 | # | Gap (POC behaviour) | Proposed change | Priority |
 |---|---|---|---|
 | 1 | Fixed-size transport files: when full, the session must be restarted (256 MiB exec, 1 GiB desktop; ~700 PNG or ~6000 JPEG screenshots) | Segment rotation: the host announces a new file pair in a control message, the agent switches after acknowledging. Alternatively, write each screenshot to its own file in `rx\` with a size check | P0 |
-| 2 | Disk saturation: the sandbox can fill the host volume through `rx\` | Refuse to start below a configurable free-space threshold (default 10 GB) and cap the bytes received per session; monitor free space and stop the session below the threshold; a fixed-size VHD or quota-limited volume is documented as an option | P0 |
+| 2 | Disk saturation: the sandbox can fill the host volume through `rx\` | Refuse to start below a configurable free-space threshold (default 10 GB) and cap the bytes received per session; monitor free space and stop the session below the threshold; a fixed-size VHD or quota-limited volume is documented as an option. **Implemented** (#7): [disk-guard.md](disk-guard.md) | P0 |
 | 3 | No file transfer: inputs only through `--map-ro`, outputs only through stdout | `put_file`: host copies into a per-session read-only staging folder (`C:\bridge\in\staging`). `get_file`: guest copies into `rx\out\` and the host checks name, size limit and type, and refuses reparse points, as in the cleanup code | P0 |
 | 4 | The desktop agent is not restarted if it dies; restarting it on the old files would replay old requests | Start a new desktop file pair (new ids, new Hello) and launch a fresh agent with `wsb exec --run-as ExistingLogin` | P1 |
 | 5 | Resolution may change after a reconnection | The server invalidates the last screenshot size and requires a new screenshot before coordinates are accepted | P1 |
@@ -337,6 +337,32 @@ model between the user and the sandbox.
   the sandbox is ever written to `tools\` or next to a binary.
 - **Same trust boundary.** Windows Sandbox stays the only isolation. The
   toolkit documentation must say so in the same words as the POC.
+- **Cleanup of `rx\`.** This replaces the POC rule "cleanup never recurses
+  into a sandbox-writable tree", which left a session that could never be
+  removed (and blocked every later `start`) once the sandbox created a
+  sub-folder in `rx\`:
+  - `agent\` and `tx\` (read-only in the sandbox) are emptied without
+    entering any sub-folder.
+  - `rx\` is removed with its sub-folders only once nothing can write into
+    it: `wsb.exe` no longer lists the sandbox, or the local agent process
+    has exited. In manual mode, or when this cannot be confirmed, only its
+    top-level files and links are removed.
+  - A link, junction or other reparse point is removed as a link; its
+    target is never followed. A folder is entered only through a handle
+    opened with `FILE_FLAG_OPEN_REPARSE_POINT` and without
+    `FILE_SHARE_DELETE`, checked as a plain directory: it cannot be
+    replaced by a junction while it is emptied, and the walk never leaves
+    the session folder. A read-only attribute is cleared on the entry
+    itself, never on a link target.
+  - The walk is bounded like the disk guard's scan: 32 levels of
+    sub-folders and 100000 entries at most.
+  - What is still left in `rx\` (a sub-folder that may still be written,
+    a tree over the bounds, files still failing after the retry delay) is
+    moved, with one rename inside the bridge home, to
+    `quarantine\<session>-rx` in the bridge home. The session state is then
+    removed anyway, and `stop` (or the disk guard's `guard-stop.txt`)
+    reports the path. Nothing deletes or opens the quarantine folder: the
+    user reviews and deletes it by hand.
 
 ## 8. Testing and release
 

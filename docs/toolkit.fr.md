@@ -319,7 +319,7 @@ utilisable, **P2** plus tard.
 | # | Manque (comportement du POC) | Changement proposé | Priorité |
 |---|---|---|---|
 | 1 | Fichiers de transport de taille fixe : une fois pleins, il faut redémarrer la session (256 Mio exec, 1 Gio desktop ; ~700 captures PNG ou ~6000 JPEG) | Rotation de segments : l'hôte annonce une nouvelle paire de fichiers dans un message de contrôle, l'agent bascule après acquittement. Autre option : écrire chaque capture dans son propre fichier sous `rx\`, avec contrôle de taille | P0 |
-| 2 | Saturation du disque : la sandbox peut remplir le volume hôte via `rx\` | Refuser de démarrer sous un seuil d'espace libre configurable (10 Go par défaut) et plafonner les octets reçus par session ; surveiller l'espace libre et arrêter la session sous le seuil ; un VHD de taille fixe ou un volume à quota est documenté comme option | P0 |
+| 2 | Saturation du disque : la sandbox peut remplir le volume hôte via `rx\` | Refuser de démarrer sous un seuil d'espace libre configurable (10 Go par défaut) et plafonner les octets reçus par session ; surveiller l'espace libre et arrêter la session sous le seuil ; un VHD de taille fixe ou un volume à quota est documenté comme option. **Implémenté** (#7) : [disk-guard.md](disk-guard.md) | P0 |
 | 3 | Pas de transfert de fichiers : entrées seulement via `--map-ro`, sorties seulement via stdout | `put_file` : l'hôte copie dans un dossier de dépôt en lecture seule propre à la session (`C:\bridge\in\staging`). `get_file` : l'invité copie dans `rx\out\`, l'hôte vérifie le nom, la limite de taille et le type, et refuse les points d'analyse (reparse points), comme le code de nettoyage | P0 |
 | 4 | L'agent bureau n'est pas relancé s'il meurt ; le relancer sur les anciens fichiers rejouerait les anciennes requêtes | Créer une nouvelle paire de fichiers desktop (nouveaux identifiants, nouveau Hello) et lancer un nouvel agent avec `wsb exec --run-as ExistingLogin` | P1 |
 | 5 | La résolution peut changer après une reconnexion | Le serveur invalide la taille de la dernière capture et exige une nouvelle capture avant d'accepter des coordonnées | P1 |
@@ -372,6 +372,35 @@ de placer un modèle entre l'utilisateur et la sandbox.
 - **Même frontière de confiance.** Windows Sandbox reste la seule isolation.
   La documentation du toolkit doit le dire dans les mêmes termes que le
   POC.
+- **Nettoyage de `rx\`.** Cette règle remplace celle du POC (« le
+  nettoyage ne descend jamais dans une arborescence modifiable par la
+  sandbox »), qui laissait une session impossible à supprimer (et bloquait
+  tout `start` suivant) dès que la sandbox créait un sous-dossier dans
+  `rx\` :
+  - `agent\` et `tx\` (en lecture seule dans la sandbox) sont vidés sans
+    entrer dans aucun sous-dossier.
+  - `rx\` n'est supprimé avec ses sous-dossiers qu'une fois que plus rien
+    ne peut y écrire : `wsb.exe` ne liste plus la sandbox, ou le processus
+    de l'agent local est terminé. En mode manuel, ou quand ce n'est pas
+    confirmé, seuls ses fichiers et liens de premier niveau sont supprimés.
+  - Un lien, une jonction ou tout autre point d'analyse (reparse point) est
+    supprimé en tant que lien ; sa cible n'est jamais suivie. On n'entre
+    dans un dossier que par un handle ouvert avec
+    `FILE_FLAG_OPEN_REPARSE_POINT` et sans `FILE_SHARE_DELETE`, vérifié
+    comme dossier ordinaire : il ne peut pas être remplacé par une
+    jonction pendant qu'on le vide, et le parcours ne sort jamais du
+    dossier de session. L'attribut lecture seule est retiré sur l'entrée
+    elle-même, jamais sur la cible d'un lien.
+  - Le parcours est borné comme l'analyse du garde-disque : 32 niveaux de
+    sous-dossiers et 100000 entrées au plus.
+  - Ce qui reste dans `rx\` (un sous-dossier qui peut encore être écrit,
+    une arborescence hors bornes, des fichiers encore en échec après le
+    délai de nouvelle tentative) est déplacé, par un seul renommage dans
+    le dossier home du bridge, vers `quarantine\<session>-rx`. L'état de
+    session est alors supprimé quand même, et `stop` (ou le
+    `guard-stop.txt` du garde-disque) indique le chemin. Rien ne supprime
+    ni n'ouvre le dossier de quarantaine : l'utilisateur l'examine et le
+    supprime à la main.
 
 ## 8. Tests et release
 

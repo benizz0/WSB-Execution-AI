@@ -118,6 +118,7 @@ fn start_agent(name: &str, width: u32) -> Agent {
             agent_pid: 0,
             agent_info: String::new(),
         }),
+        guard: None,
     };
     let h = wait_handshake(&state, ChannelKind::Desktop, Duration::from_secs(20))
         .expect("desktop agent handshake");
