@@ -15,6 +15,7 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
 };
 
+use super::guard::{self, GuardLimits};
 use super::sandbox::{
     self, GUEST_AGENT_EXE, GUEST_RX_DIR, GUEST_TX_DIR, ReadOnlyMap, SandboxOptions, SessionLayout,
 };
@@ -97,6 +98,14 @@ pub struct SessionState {
     pub sandbox: SandboxOptions,
     /// Desktop agent channel (`start --desktop`).
     pub desktop: Option<DesktopState>,
+    /// Disk guard of the session (absent in states written by older builds).
+    pub guard: Option<GuardState>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GuardState {
+    pub pid: u32,
+    pub limits: GuardLimits,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +172,12 @@ impl SessionState {
                 clean(&d.agent_info)
             ));
         }
+        if let Some(g) = &self.guard {
+            text.push_str(&format!(
+                "guard_pid={}\nmin_free_space={}\nmax_session_bytes={}\n",
+                g.pid, g.limits.min_free_space, g.limits.max_session_bytes
+            ));
+        }
         let tmp = home.join("session.state.tmp");
         fs::write(&tmp, text)?;
         fs::rename(tmp, state_path(home))
@@ -225,6 +240,20 @@ impl SessionState {
                         .parse()
                         .map_err(|_| bad("desktop_pid"))?,
                     agent_info: get("desktop_info")?,
+                }),
+            },
+            guard: match get("guard_pid") {
+                Err(_) => None,
+                Ok(pid) => Some(GuardState {
+                    pid: pid.parse().map_err(|_| bad("guard_pid"))?,
+                    limits: GuardLimits {
+                        min_free_space: get("min_free_space")?
+                            .parse()
+                            .map_err(|_| bad("min_free_space"))?,
+                        max_session_bytes: get("max_session_bytes")?
+                            .parse()
+                            .map_err(|_| bad("max_session_bytes"))?,
+                    },
                 }),
             },
         }))
@@ -660,6 +689,10 @@ pub struct StartOptions {
     pub desktop: bool,
     pub desktop_width: u32,
     pub desktop_max_file_size: u64,
+    /// Disk guard limits (`--min-free-space`, `--max-session-bytes`).
+    pub guard: GuardLimits,
+    /// Interval between two checks of the guard process.
+    pub guard_interval: Duration,
 }
 
 impl Default for StartOptions {
@@ -677,6 +710,8 @@ impl Default for StartOptions {
             desktop: false,
             desktop_width: crate::protocol::desktop::DEFAULT_DESKTOP_WIDTH,
             desktop_max_file_size: DEFAULT_DESKTOP_MAX_FILE_SIZE,
+            guard: GuardLimits::default(),
+            guard_interval: guard::DEFAULT_INTERVAL,
         }
     }
 }
@@ -745,6 +780,18 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
             "wsb-bridge: WARNING: networking ENABLED in the sandbox (it can reach the network and possibly host services)"
         );
     }
+    let min_cap = guard::min_session_bytes(
+        opts.max_file_size,
+        opts.desktop.then_some(opts.desktop_max_file_size),
+    );
+    if opts.guard.max_session_bytes < min_cap {
+        return Err(format!(
+            "--max-session-bytes must be at least {min_cap} (transport file limits + {} margin)",
+            guard::fmt_bytes(guard::SESSION_BYTES_MARGIN)
+        ));
+    }
+    guard::check_free_space(&home, opts.guard.min_free_space)?;
+    guard::clear_last_stop(&home);
     if opts.mode == SessionMode::Wsb && !sandbox::wsb_available() {
         return Err(
             "wsb.exe (Windows Sandbox CLI) not found; use `start --manual` to open the generated .wsb file"
@@ -820,6 +867,7 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
         created: unix_now(),
         sandbox: sandbox_opts.clone(),
         desktop,
+        guard: None,
     };
 
     let launched = (|| -> Result<(), String> {
@@ -906,6 +954,17 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                 None
             };
             Ok((hello, desktop))
+        })
+        .and_then(|ready| {
+            // The guard watches the session from now on, between commands
+            // too. No guard, no session.
+            let pid = guard::spawn(&state, opts.guard, opts.guard_interval)?;
+            state.guard = Some(GuardState {
+                pid,
+                limits: opts.guard,
+            });
+            state.save(&home).map_err(|e| e.to_string())?;
+            Ok(ready)
         });
     match ready {
         Ok((hello, desktop)) => {
@@ -925,6 +984,14 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
             }
             if let Some(d) = desktop {
                 println!("desktop: {d}");
+            }
+            if let Some(g) = &state.guard {
+                println!(
+                    "disk guard: pid {}, min free space {}, session cap {}",
+                    g.pid,
+                    guard::fmt_bytes(g.limits.min_free_space),
+                    guard::fmt_bytes(g.limits.max_session_bytes)
+                );
             }
             println!("status: ready");
             Ok(())
@@ -1102,6 +1169,11 @@ fn teardown(home: &Path, st: &SessionState, graceful: bool) -> Result<(), String
     Ok(())
 }
 
+/// Stop a session and remove its files (used by the disk guard).
+pub(crate) fn stop_session(home: &Path, st: &SessionState, graceful: bool) -> Result<(), String> {
+    teardown(home, st, graceful)
+}
+
 /// Send Shutdown and wait for its echo.
 fn shutdown_agent(ch: &mut HostChannel, wait: Duration) -> Result<bool, String> {
     ch.send(&Frame::empty(MessageType::Shutdown, SESSION_STREAM))?;
@@ -1119,7 +1191,10 @@ fn shutdown_agent(ch: &mut HostChannel, wait: Duration) -> Result<bool, String> 
 
 pub fn stop() -> Result<(), String> {
     let home = sandbox::home_dir().map_err(|e| e.to_string())?;
-    let st = SessionState::load(&home)?.ok_or("no active session")?;
+    let st = SessionState::load(&home)?.ok_or_else(|| match guard::last_stop(&home) {
+        Some(why) => format!("no active session (last {why})"),
+        None => "no active session".into(),
+    })?;
     teardown(&home, &st, true)?;
     println!("session stopped and cleaned up");
     Ok(())
@@ -1127,7 +1202,10 @@ pub fn stop() -> Result<(), String> {
 
 pub fn load_session() -> Result<SessionState, String> {
     let home = sandbox::home_dir().map_err(|e| e.to_string())?;
-    SessionState::load(&home)?.ok_or_else(|| "no active session; run `wsb-toolkit start`".into())
+    SessionState::load(&home)?.ok_or_else(|| match guard::last_stop(&home) {
+        Some(why) => format!("no active session; run `wsb-toolkit start` (last {why})"),
+        None => "no active session; run `wsb-toolkit start`".into(),
+    })
 }
 
 fn print_sandbox_options(o: &SandboxOptions) {
@@ -1183,6 +1261,7 @@ pub fn status() -> Result<bool, String> {
         show(rx_used),
         st.max_file_size
     );
+    let guard_ok = print_guard_status(&st);
     let desktop_ok = if st.desktop.is_some() {
         super::desktop::print_status(&st)
     } else {
@@ -1194,13 +1273,39 @@ pub fn status() -> Result<bool, String> {
     match r {
         Ok(rtt) => {
             println!("heartbeat: ok (rtt {:.2} ms)", rtt.as_secs_f64() * 1e3);
-            Ok(desktop_ok)
+            Ok(desktop_ok && guard_ok)
         }
         Err(e) => {
             println!("heartbeat: FAILED ({e})");
             Ok(false)
         }
     }
+}
+
+/// Prints the disk guard line of `status`. False if the guard is missing or
+/// a limit is crossed.
+fn print_guard_status(st: &SessionState) -> bool {
+    let Some(g) = &st.guard else {
+        println!("disk guard: none (session started by an older build)");
+        return false;
+    };
+    let running = guard::is_running(&st.root);
+    let now = match guard::check(&st.root, &st.layout().rx_dir(), g.limits) {
+        guard::Verdict::Ok { free, usage } => format!(
+            "free space {} (min {}), session {} of {}",
+            guard::fmt_bytes(free),
+            guard::fmt_bytes(g.limits.min_free_space),
+            guard::fmt_bytes(usage.bytes),
+            guard::fmt_bytes(g.limits.max_session_bytes)
+        ),
+        guard::Verdict::Violation(r) => format!("LIMIT CROSSED: {r}"),
+    };
+    println!(
+        "disk guard: pid {} ({}), {now}",
+        g.pid,
+        if running { "running" } else { "NOT RUNNING" }
+    );
+    running && !now.starts_with("LIMIT")
 }
 
 pub struct ExecCliOptions {

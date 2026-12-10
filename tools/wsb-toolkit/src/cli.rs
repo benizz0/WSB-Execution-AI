@@ -6,7 +6,7 @@ use std::time::Duration;
 use wsb_core::args::{Args, check_payload, list};
 use wsb_core::diagnostics::{benchmark, fsprobe};
 use wsb_core::host::client::{self, ExecCliOptions, SessionMode, StartOptions};
-use wsb_core::host::desktop;
+use wsb_core::host::{desktop, guard};
 use wsb_core::protocol::desktop::{DesktopRequest, ImageFormat, MouseButton, parse_key_combo};
 use wsb_core::protocol::{ExecMode, ExecRequest};
 use wsb_core::transport::PollConfig;
@@ -32,6 +32,10 @@ HOST COMMANDS
       --desktop-width N               logical screen width for screenshots and coordinates
                                       (default 1280, never above the real width)
       --desktop-max-file-size BYTES   desktop transport size limit (default 1073741824)
+      --min-free-space BYTES          refuse to start, and stop the session, when the host volume
+                                      holding the session has less free space (default 10737418240)
+      --max-session-bytes BYTES       stop the session when the sandbox has written more than this
+                                      under its rx folder (default 4294967296)
   wsb-toolkit status                   show the session and ping the agent
   wsb-toolkit exec [options] COMMAND   run a command in the sandbox (cmd.exe by default)
       --shell cmd|powershell          interpreter for COMMAND
@@ -83,6 +87,8 @@ pub fn run(argv: Vec<String>) -> i32 {
         "benchmark" => cmd_benchmark(&mut a),
         "desktop" => cmd_desktop(&mut a),
         "diag" => cmd_diag(&mut a),
+        // Internal: disk guard process started by `start`.
+        "guard" => guard::run_cli(&mut a),
         "help" | "--help" | "-h" => {
             print!("{USAGE}");
             Ok(0)
@@ -135,6 +141,15 @@ fn cmd_start(a: &mut Args) -> Result<i32, String> {
             "--desktop" => o.desktop = true,
             "--desktop-width" => o.desktop_width = a.num(&f)?,
             "--desktop-max-file-size" => o.desktop_max_file_size = a.num(&f)?,
+            "--min-free-space" => o.guard.min_free_space = a.num(&f)?,
+            "--max-session-bytes" => o.guard.max_session_bytes = a.num(&f)?,
+            "--guard-interval-ms" => {
+                let ms: u64 = a.num(&f)?;
+                if !(50..=60_000).contains(&ms) {
+                    return Err("--guard-interval-ms must be within 50..=60000".into());
+                }
+                o.guard_interval = Duration::from_millis(ms);
+            }
             other => return Err(format!("start: unknown option {other}")),
         }
     }

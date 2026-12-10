@@ -28,8 +28,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-    ReadDirectoryChangesW,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FindClose, FindFirstStreamW,
+    FindNextStreamW, FindStreamInfoStandard, GetDiskFreeSpaceExW, GetFileInformationByHandle,
+    ReadDirectoryChangesW, SYNCHRONIZE, WIN32_FIND_STREAM_DATA,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
@@ -52,8 +53,8 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenProcessToken, OpenThread,
-    ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenMutexW, OpenProcessToken,
+    OpenThread, ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
 };
 
 fn wide(s: &OsStr) -> Vec<u16> {
@@ -107,6 +108,58 @@ pub fn file_info(file: &File) -> io::Result<FileInfo> {
         links: info.nNumberOfLinks,
         size: ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64,
     })
+}
+
+/// Bytes free on the volume holding `path`, as available to the calling
+/// user (disk quotas included).
+pub fn free_space(path: &Path) -> io::Result<u64> {
+    let w = wide(path.as_os_str());
+    let mut avail = 0u64;
+    if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, null_mut(), null_mut()) } == 0 {
+        return Err(last_error());
+    }
+    Ok(avail)
+}
+
+/// Sizes of the data streams of a file or directory: the unnamed stream
+/// and every alternate data stream (`name:stream`), which the plain file
+/// size does not include. Returns `(total bytes, stream count)`; stops after
+/// `max_streams` streams (the count then exceeds the bound).
+pub fn stream_sizes(path: &Path, max_streams: u32) -> io::Result<(u64, u32)> {
+    const ERROR_HANDLE_EOF: i32 = 38;
+    let w = wide(path.as_os_str());
+    let mut data: WIN32_FIND_STREAM_DATA = unsafe { std::mem::zeroed() };
+    let h = unsafe {
+        FindFirstStreamW(
+            w.as_ptr(),
+            FindStreamInfoStandard,
+            (&mut data as *mut WIN32_FIND_STREAM_DATA).cast(),
+            0,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        let e = last_error();
+        // No stream at all (a directory without alternate streams).
+        if e.raw_os_error() == Some(ERROR_HANDLE_EOF) {
+            return Ok((0, 0));
+        }
+        return Err(e);
+    }
+    let (mut total, mut count) = (0u64, 0u32);
+    loop {
+        total = total.saturating_add(data.StreamSize.max(0) as u64);
+        count += 1;
+        if count > max_streams {
+            break;
+        }
+        if unsafe { FindNextStreamW(h, (&mut data as *mut WIN32_FIND_STREAM_DATA).cast()) } == 0 {
+            break;
+        }
+    }
+    unsafe {
+        FindClose(h);
+    }
+    Ok((total, count))
 }
 
 /// Mark a file as sparse (unwritten ranges consume no disk space).
@@ -319,8 +372,9 @@ impl Drop for NamedMutex {
 /// (`cmd | ...`, a test harness) would then never see EOF. Children spawned
 /// with `Stdio::inherit()` are unaffected (std duplicates the handle).
 /// Start this executable again as `<command> <args...>`, detached: no
-/// console, own process group, no inherited standard handles.
-pub fn spawn_detached_self(command: &str, args: &[String]) -> io::Result<()> {
+/// console, own process group, no inherited standard handles. Returns the
+/// process id.
+pub fn spawn_detached_self(command: &str, args: &[String]) -> io::Result<u32> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::{
         CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
@@ -333,7 +387,7 @@ pub fn spawn_detached_self(command: &str, args: &[String]) -> io::Result<()> {
         .stderr(std::process::Stdio::null())
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
         .spawn()
-        .map(|_| ())
+        .map(|c| c.id())
 }
 
 pub fn disable_std_handle_inheritance() {
@@ -345,6 +399,19 @@ pub fn disable_std_handle_inheritance() {
             }
         }
     }
+}
+
+/// Does a named mutex exist (some process holds it)? Never creates it.
+pub fn mutex_exists(name: &str) -> bool {
+    let w = wide(OsStr::new(name));
+    let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, w.as_ptr()) };
+    if h.is_null() {
+        return false;
+    }
+    unsafe {
+        CloseHandle(h);
+    }
+    true
 }
 
 /// Returns `None` if another process already owns a mutex with this name.
