@@ -79,9 +79,13 @@ A new `start` deletes `guard-stop.txt`. One guard at most runs per session
   miss them;
 - logical sizes are counted: a sparse file counts in full, which errs on
   the safe side;
-- the guard only reads metadata. It never opens file contents, never
-  deletes recursively and never deletes anything itself: cleanup is the
-  same non-recursive cleanup as `stop`.
+- the guard only reads metadata. It never opens file contents and never
+  deletes anything itself: it stops the session through the same cleanup
+  as `stop`, which removes `rx\` with its sub-folders only once the
+  sandbox is stopped, never follows links, uses the same bounds as the
+  scan, and moves what it cannot remove to `quarantine\` (see section 7 of
+  [toolkit.md](toolkit.md)). The quarantine path is then added to
+  `guard-stop.txt`.
 
 Residual race: between the moment the scan sees a real sub-folder and the
 moment it lists it, the sandbox can replace it with a junction. The scan
@@ -122,8 +126,9 @@ that time.
   stops the bridge session.
 - Writes inside the sandbox's own virtual disk are not measured: they are
   bounded by Windows Sandbox, not by this tool.
-- Cleanup after a stop is non-recursive: a real sub-folder created by the
-  sandbox in `rx\` is left in place and reported, as for `stop`.
+- The quarantine folder of the bridge home is not watched and never
+  emptied automatically: what the cleanup moved there still uses disk
+  space until the user deletes it.
 
 ## Hard limit: fixed-size volume (optional)
 

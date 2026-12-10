@@ -337,6 +337,32 @@ model between the user and the sandbox.
   the sandbox is ever written to `tools\` or next to a binary.
 - **Same trust boundary.** Windows Sandbox stays the only isolation. The
   toolkit documentation must say so in the same words as the POC.
+- **Cleanup of `rx\`.** This replaces the POC rule "cleanup never recurses
+  into a sandbox-writable tree", which left a session that could never be
+  removed (and blocked every later `start`) once the sandbox created a
+  sub-folder in `rx\`:
+  - `agent\` and `tx\` (read-only in the sandbox) are emptied without
+    entering any sub-folder.
+  - `rx\` is removed with its sub-folders only once nothing can write into
+    it: `wsb.exe` no longer lists the sandbox, or the local agent process
+    has exited. In manual mode, or when this cannot be confirmed, only its
+    top-level files and links are removed.
+  - A link, junction or other reparse point is removed as a link; its
+    target is never followed. A folder is entered only through a handle
+    opened with `FILE_FLAG_OPEN_REPARSE_POINT` and without
+    `FILE_SHARE_DELETE`, checked as a plain directory: it cannot be
+    replaced by a junction while it is emptied, and the walk never leaves
+    the session folder. A read-only attribute is cleared on the entry
+    itself, never on a link target.
+  - The walk is bounded like the disk guard's scan: 32 levels of
+    sub-folders and 100000 entries at most.
+  - What is still left in `rx\` (a sub-folder that may still be written,
+    a tree over the bounds, files still failing after the retry delay) is
+    moved, with one rename inside the bridge home, to
+    `quarantine\<session>-rx` in the bridge home. The session state is then
+    removed anyway, and `stop` (or the disk guard's `guard-stop.txt`)
+    reports the path. Nothing deletes or opens the quarantine folder: the
+    user reviews and deletes it by hand.
 
 ## 8. Testing and release
 

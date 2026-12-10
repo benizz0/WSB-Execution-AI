@@ -3,12 +3,16 @@
 
 use std::fs;
 use std::io;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+};
 
 use crate::win;
 
@@ -498,55 +502,270 @@ pub fn launch_wsb_file(path: &Path) -> io::Result<()> {
 // Cleanup
 // ---------------------------------------------------------------------------
 
+/// Bounds of the cleanup of a session folder: the bounds of the disk
+/// guard's scan, so a tree the guard accepted can always be removed.
+pub const MAX_CLEANUP_ENTRIES: u64 = super::guard::MAX_SCAN_ENTRIES;
+pub const MAX_CLEANUP_DEPTH: usize = super::guard::MAX_SCAN_DEPTH;
+/// Folder of the bridge home that receives the `rx\` trees a cleanup could
+/// not remove.
+pub const QUARANTINE_DIR: &str = "quarantine";
+
+/// Can anything still write into the session's `rx\` folder?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RxWriter {
+    /// Confirmed stopped: `wsb.exe` no longer lists the sandbox, or the
+    /// local agent process has exited. Nothing changes the tree while it
+    /// is removed, so `rx\` is removed with its sub-folders, within bounds.
+    Stopped,
+    /// Possibly still running (manual mode, sandbox id unknown, local agent
+    /// still alive): only the top-level files and links of `rx\` are
+    /// removed, no sub-folder is entered.
+    MaybeRunning,
+}
+
 fn is_reparse(md: &fs::Metadata) -> bool {
     md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-/// Remove the top-level entries of one session sub-directory without ever
-/// recursing or following links. Returns the entries left behind.
-fn clean_flat_dir(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut left = Vec::new();
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(left),
-        Err(e) => return Err(e),
-    };
-    for entry in entries {
-        let path = entry?.path();
-        let md = fs::symlink_metadata(&path)?;
-        let res = if is_reparse(&md) {
-            // Delete the link itself; the target is never touched.
-            if md.is_dir() {
-                fs::remove_dir(&path)
-            } else {
-                fs::remove_file(&path)
-            }
-        } else if md.is_file() {
-            fs::remove_file(&path)
+fn is_dir_attr(md: &fs::Metadata) -> bool {
+    md.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
+/// A real directory, not a link or junction to one.
+fn is_plain_dir(md: &fs::Metadata) -> bool {
+    is_dir_attr(md) && !is_reparse(md)
+}
+
+/// Open a directory without following a final reparse point and keep it
+/// from being renamed, replaced or deleted while the handle is open (no
+/// `FILE_SHARE_DELETE`). Fails unless it is a plain directory.
+fn pin_dir(path: &Path) -> io::Result<fs::File> {
+    let f = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    if !is_plain_dir(&f.metadata()?) {
+        return Err(io::Error::other("not a plain directory"));
+    }
+    Ok(f)
+}
+
+/// Clear the read-only attribute of `path` itself (on a link: of the link,
+/// never of its target). Returns false if it was not set.
+fn clear_readonly(path: &Path) -> io::Result<bool> {
+    let f = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut perm = f.metadata()?.permissions();
+    if !perm.readonly() {
+        return Ok(false);
+    }
+    // Windows: clears FILE_ATTRIBUTE_READONLY only; the ACL is unchanged
+    // (the lint is about Unix permission bits).
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    f.set_permissions(perm)?;
+    Ok(true)
+}
+
+/// Remove one directory entry itself: a link or junction is removed as a
+/// link (its target is never touched), a directory must already be empty.
+/// A read-only attribute, which the sandbox can set, is cleared first.
+fn remove_entry(path: &Path, md: &fs::Metadata) -> io::Result<()> {
+    let rm = || {
+        if is_dir_attr(md) {
+            fs::remove_dir(path)
         } else {
-            // A real sub-directory: never recurse into sandbox-writable trees.
-            Err(io::Error::other("unexpected directory"))
+            fs::remove_file(path)
+        }
+    };
+    match rm() {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            if clear_readonly(path)? {
+                rm()
+            } else {
+                Err(e)
+            }
+        }
+        r => r,
+    }
+}
+
+/// What a cleaning pass left behind.
+#[derive(Debug, Default)]
+struct Left {
+    /// Could not be removed (still in use, access denied): a later pass may
+    /// succeed.
+    failed: Vec<PathBuf>,
+    /// Deliberately left in place (a folder deeper than allowed, a tree
+    /// over the entry bound): another pass cannot help.
+    refused: Vec<PathBuf>,
+}
+
+impl Left {
+    fn is_empty(&self) -> bool {
+        self.failed.is_empty() && self.refused.is_empty()
+    }
+    fn len(&self) -> usize {
+        self.failed.len() + self.refused.len()
+    }
+    fn paths(&self) -> impl Iterator<Item = String> + '_ {
+        self.failed
+            .iter()
+            .chain(&self.refused)
+            .map(|p| p.display().to_string())
+    }
+}
+
+/// Bounded, link-safe removal of a tree written by the sandbox.
+struct TreeCleaner {
+    /// Entries that may still be visited.
+    budget: u64,
+    /// Deepest folder level entered (0: the root only).
+    max_depth: usize,
+    left: Left,
+}
+
+impl TreeCleaner {
+    /// Remove `path`, `depth` levels below the root of the cleanup. A link
+    /// is removed as a link. A folder is entered only once pinned and
+    /// checked as a plain directory through the pinning handle, and only
+    /// names listed in it are joined to its path: the walk never leaves the
+    /// root and never goes through a link, even if the tree changes meanwhile.
+    fn remove(&mut self, path: &Path, depth: usize) {
+        let md = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(_) => return self.left.failed.push(path.to_path_buf()),
         };
-        if res.is_err() {
-            left.push(path);
+        if is_plain_dir(&md) {
+            if depth > self.max_depth {
+                return self.left.refused.push(path.to_path_buf());
+            }
+            let before = self.left.len();
+            match pin_dir(path) {
+                Ok(_pin) => self.empty(path, depth),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                Err(_) => return self.left.failed.push(path.to_path_buf()),
+            }
+            if self.left.len() > before {
+                return; // something inside stays, so does the folder
+            }
+        }
+        match remove_entry(path, &md) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => self.left.failed.push(path.to_path_buf()),
         }
     }
-    Ok(left)
+
+    /// Remove the content of `dir`, pinned by the caller.
+    fn empty(&mut self, dir: &Path, depth: usize) {
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(_) => return self.left.failed.push(dir.to_path_buf()),
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return self.left.failed.push(dir.to_path_buf());
+            };
+            if self.budget == 0 {
+                return self.left.refused.push(dir.to_path_buf());
+            }
+            self.budget -= 1;
+            self.remove(&entry.path(), depth + 1);
+        }
+    }
+}
+
+/// Remove `dir` and its content, entering at most `max_depth` levels of
+/// sub-folders (0: top-level files and links only) and visiting at most
+/// `max_entries` entries. Returns what is left.
+fn remove_tree(dir: &Path, max_entries: u64, max_depth: usize) -> Left {
+    let mut c = TreeCleaner {
+        budget: max_entries,
+        max_depth,
+        left: Left::default(),
+    };
+    c.remove(dir, 0);
+    c.left
+}
+
+/// Move the leftover `rx\` tree of a session to
+/// `<home>\quarantine\<session>-rx`. A rename within the bridge home (one
+/// volume): nothing inside is opened, followed or copied.
+fn quarantine_rx(layout: &SessionLayout, home: &Path) -> io::Result<PathBuf> {
+    let q = home.join(QUARANTINE_DIR);
+    match fs::create_dir(&q) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    if !is_plain_dir(&fs::symlink_metadata(&q)?) {
+        return Err(io::Error::other(format!(
+            "{} is not a plain folder",
+            q.display()
+        )));
+    }
+    let name = layout
+        .root
+        .file_name()
+        .ok_or_else(|| io::Error::other("the session folder has no name"))?
+        .to_string_lossy()
+        .into_owned();
+    let dest = (1..=100)
+        .map(|n| match n {
+            1 => q.join(format!("{name}-rx")),
+            n => q.join(format!("{name}-rx-{n}")),
+        })
+        .find(|p| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound))
+        .ok_or_else(|| io::Error::other("no free quarantine name"))?;
+    fs::rename(layout.rx_dir(), &dest)?;
+    Ok(dest)
 }
 
 /// Delete a session directory. Retries for a while because the sandbox may
 /// still hold handles right after being stopped.
-pub fn cleanup_session(layout: &SessionLayout, retry_for: Duration) -> Result<(), String> {
+///
+/// `agent\` and `tx\` (read-only in the sandbox) only hold files. `rx\` is
+/// written by the sandbox: see [`RxWriter`] for how deep it is removed.
+/// What cannot be removed from `rx\` (a sub-folder while the sandbox may
+/// still write, a tree over the bounds, or anything still failing at the
+/// deadline) is moved to the quarantine folder of `home` and the session
+/// is cleaned up anyway: returns the quarantine path then.
+pub fn cleanup_session(
+    layout: &SessionLayout,
+    home: &Path,
+    writer: RxWriter,
+    retry_for: Duration,
+) -> Result<Option<PathBuf>, String> {
     let until = Instant::now() + retry_for;
+    let rx_depth = match writer {
+        RxWriter::Stopped => MAX_CLEANUP_DEPTH,
+        RxWriter::MaybeRunning => 0,
+    };
+    let mut quarantined = None;
     loop {
-        let mut left = Vec::new();
-        for d in [layout.agent_dir(), layout.tx_dir(), layout.rx_dir()] {
-            match clean_flat_dir(&d) {
-                Ok(l) => left.extend(l),
-                Err(e) => left.push(d.join(format!("<{e}>"))),
-            }
-            if d.exists() && fs::remove_dir(&d).is_err() {
-                left.push(d);
+        let mut left: Vec<String> = Vec::new();
+        for d in [layout.agent_dir(), layout.tx_dir()] {
+            left.extend(remove_tree(&d, MAX_CLEANUP_ENTRIES, 0).paths());
+        }
+        let rx = remove_tree(&layout.rx_dir(), MAX_CLEANUP_ENTRIES, rx_depth);
+        if !rx.is_empty() {
+            if !rx.refused.is_empty() || Instant::now() >= until {
+                match quarantine_rx(layout, home) {
+                    Ok(q) => quarantined = Some(q),
+                    Err(e) => {
+                        left.extend(rx.paths());
+                        left.push(format!("(quarantine of rx failed: {e})"));
+                    }
+                }
+            } else {
+                left.extend(rx.paths());
             }
         }
         for f in [
@@ -555,19 +774,18 @@ pub fn cleanup_session(layout: &SessionLayout, retry_for: Duration) -> Result<()
             layout.desktop_lock_file(),
         ] {
             if f.exists() && fs::remove_file(&f).is_err() {
-                left.push(f);
+                left.push(f.display().to_string());
             }
         }
         if left.is_empty() {
             return match fs::remove_dir(&layout.root) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Ok(()) => Ok(quarantined),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(quarantined),
                 Err(e) => Err(format!("cannot remove {}: {e}", layout.root.display())),
             };
         }
         if Instant::now() >= until {
-            let list: Vec<String> = left.iter().map(|p| p.display().to_string()).collect();
-            return Err(format!("could not remove: {}", list.join(", ")));
+            return Err(format!("could not remove: {}", left.join(", ")));
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -652,6 +870,114 @@ mod tests {
         let j = r#"{ "WindowsSandboxEnvironments": [ { "Id": "265F7A05-876b-4822-a067-34bc18e020ac" }, { "Id": "bad" } ] }"#;
         assert_eq!(parse_ids(j), vec!["265f7a05-876b-4822-a067-34bc18e020ac"]);
         assert!(parse_ids("{}").is_empty());
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let ok = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J failed");
+    }
+
+    /// A session folder under `home/sessions`, with a host folder outside
+    /// it that junctions in rx point to.
+    fn session_with_junctions(name: &str) -> (PathBuf, SessionLayout, PathBuf) {
+        let t = tmp(name);
+        let home = t.join("home");
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        let layout = SessionLayout::create(&home, "t").unwrap();
+        let outside = t.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"host").unwrap();
+        let rx = layout.rx_dir();
+        fs::write(rx.join("stream.bin"), b"x").unwrap();
+        fs::create_dir_all(rx.join("a").join("b")).unwrap();
+        fs::write(rx.join("a").join("b").join("f"), b"y").unwrap();
+        junction(&rx.join("link"), &outside);
+        junction(&rx.join("a").join("link"), &outside);
+        (home, layout, outside)
+    }
+
+    #[test]
+    fn stopped_writer_removes_rx_tree_without_following_links() {
+        let (home, layout, outside) = session_with_junctions("tree");
+        let ro = layout.rx_dir().join("a").join("ro");
+        fs::write(&ro, b"z").unwrap();
+        let mut p = fs::metadata(&ro).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(&ro, p).unwrap();
+        let q = cleanup_session(&layout, &home, RxWriter::Stopped, Duration::ZERO).unwrap();
+        assert_eq!(q, None);
+        assert!(!layout.root.exists());
+        assert!(outside.join("keep.txt").is_file());
+        assert!(!home.join(QUARANTINE_DIR).exists());
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    #[test]
+    fn running_writer_quarantines_sub_folders() {
+        let (home, layout, outside) = session_with_junctions("quarantine");
+        let q = cleanup_session(&layout, &home, RxWriter::MaybeRunning, Duration::ZERO)
+            .unwrap()
+            .expect("rx should be quarantined");
+        assert!(!layout.root.exists(), "session folder left");
+        assert!(q.starts_with(home.join(QUARANTINE_DIR)), "{}", q.display());
+        // Top-level files and links went, the sub-folder was moved untouched.
+        assert!(q.join("a").join("b").join("f").is_file());
+        assert!(!q.join("stream.bin").exists());
+        assert!(fs::symlink_metadata(q.join("link")).is_err());
+        assert!(outside.join("keep.txt").is_file());
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    #[test]
+    fn tree_removal_is_bounded() {
+        let t = tmp("bounds");
+        let deep = t.join("deep");
+        let mut d = deep.clone();
+        for i in 0..5 {
+            d = d.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("f"), b"x").unwrap();
+        // Depth: 5 levels of folders under the root, 4 allowed.
+        let left = remove_tree(&deep, 100, 4);
+        assert_eq!(left.refused.len(), 1, "{left:?}");
+        assert!(left.failed.is_empty(), "{left:?}");
+        assert!(d.join("f").is_file());
+        assert!(remove_tree(&deep, 100, 5).is_empty());
+        assert!(!deep.exists());
+
+        let wide = t.join("wide");
+        fs::create_dir(&wide).unwrap();
+        for i in 0..10 {
+            fs::write(wide.join(format!("f{i}")), b"x").unwrap();
+        }
+        let left = remove_tree(&wide, 4, 1);
+        assert_eq!(left.refused, vec![wide.clone()], "{left:?}");
+        assert_eq!(fs::read_dir(&wide).unwrap().count(), 6);
+        assert!(remove_tree(&wide, 6, 1).is_empty());
+        assert!(!wide.exists());
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn link_in_place_of_the_root_is_removed_as_a_link() {
+        let t = tmp("rootlink");
+        let target = t.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"host").unwrap();
+        let link = t.join("rx");
+        junction(&link, &target);
+        assert!(remove_tree(&link, 100, 8).is_empty());
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(target.join("keep.txt").is_file());
+        let _ = fs::remove_dir_all(&t);
     }
 
     #[test]

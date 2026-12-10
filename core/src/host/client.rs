@@ -17,7 +17,8 @@ use windows_sys::Win32::System::Threading::{
 
 use super::guard::{self, GuardLimits};
 use super::sandbox::{
-    self, GUEST_AGENT_EXE, GUEST_RX_DIR, GUEST_TX_DIR, ReadOnlyMap, SandboxOptions, SessionLayout,
+    self, GUEST_AGENT_EXE, GUEST_RX_DIR, GUEST_TX_DIR, ReadOnlyMap, RxWriter, SandboxOptions,
+    SessionLayout,
 };
 use crate::protocol::{
     DEFAULT_MAX_PAYLOAD, ErrorCode, ErrorPayload, ExecRequest, ExitReason, ExitStatus, Frame,
@@ -849,7 +850,8 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
     let (tx_id, rx_id, desktop) = match prepared {
         Ok(v) => v,
         Err(e) => {
-            let _ = sandbox::cleanup_session(&layout, Duration::ZERO);
+            // Nothing was started yet: only this process wrote in rx.
+            let _ = sandbox::cleanup_session(&layout, &home, RxWriter::Stopped, Duration::ZERO);
             return Err(e);
         }
     };
@@ -1119,8 +1121,13 @@ pub fn wait_handshake(
     }
 }
 
+/// How long `teardown` waits for the local agent to exit.
+const LOCAL_AGENT_EXIT_WAIT: Duration = Duration::from_secs(10);
+
 /// Stop the agent and the sandbox, then delete the session directory.
-fn teardown(home: &Path, st: &SessionState, graceful: bool) -> Result<(), String> {
+/// Returns the quarantine folder that received what the sandbox left in
+/// `rx\` and could not be removed, if any.
+fn teardown(home: &Path, st: &SessionState, graceful: bool) -> Result<Option<PathBuf>, String> {
     if graceful && st.desktop.is_some() {
         let acked = HostChannel::open_kind(st.clone(), ChannelKind::Desktop, PollConfig::default())
             .and_then(|mut ch| shutdown_agent(&mut ch, Duration::from_secs(5)))
@@ -1146,31 +1153,53 @@ fn teardown(home: &Path, st: &SessionState, graceful: bool) -> Result<(), String
             }
         );
     }
-    match st.mode {
+    // `rx\` is removed with its sub-folders only once nothing can write
+    // into it any more.
+    let writer = match st.mode {
         SessionMode::Wsb if !st.sandbox_id.is_empty() => {
             sandbox::wsb_stop(&st.sandbox_id, Duration::from_secs(60))?;
             eprintln!("wsb-bridge: sandbox {} stopped", st.sandbox_id);
+            RxWriter::Stopped
         }
-        SessionMode::Manual if acked => {
-            eprintln!("wsb-bridge: agent is powering off the sandbox window");
-        }
+        // `wsb start` never returned an id: no known sandbox to wait for.
+        SessionMode::Wsb => RxWriter::MaybeRunning,
         SessionMode::Manual => {
-            eprintln!("wsb-bridge: close the Windows Sandbox window if it is still open");
+            if acked {
+                eprintln!("wsb-bridge: agent is powering off the sandbox window");
+            } else {
+                eprintln!("wsb-bridge: close the Windows Sandbox window if it is still open");
+            }
+            RxWriter::MaybeRunning
         }
-        _ => {}
-    }
+        SessionMode::Local if win::wait_pid_exit(st.agent_pid, LOCAL_AGENT_EXIT_WAIT) => {
+            RxWriter::Stopped
+        }
+        SessionMode::Local => RxWriter::MaybeRunning,
+    };
     let retry = if st.mode == SessionMode::Manual {
         120
     } else {
         30
     };
-    sandbox::cleanup_session(&st.layout(), Duration::from_secs(retry))?;
+    let quarantined =
+        sandbox::cleanup_session(&st.layout(), home, writer, Duration::from_secs(retry))?;
+    if let Some(q) = &quarantined {
+        eprintln!(
+            "wsb-bridge: WARNING: files the sandbox left in rx could not be removed and were moved to {}; they are untrusted: do not open them, delete the folder by hand",
+            q.display()
+        );
+    }
     SessionState::remove(home);
-    Ok(())
+    Ok(quarantined)
 }
 
-/// Stop a session and remove its files (used by the disk guard).
-pub(crate) fn stop_session(home: &Path, st: &SessionState, graceful: bool) -> Result<(), String> {
+/// Stop a session and remove its files (used by the disk guard). Returns
+/// the quarantine folder of what could not be removed, if any.
+pub(crate) fn stop_session(
+    home: &Path,
+    st: &SessionState,
+    graceful: bool,
+) -> Result<Option<PathBuf>, String> {
     teardown(home, st, graceful)
 }
 

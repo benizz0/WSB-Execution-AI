@@ -372,6 +372,35 @@ de placer un modèle entre l'utilisateur et la sandbox.
 - **Même frontière de confiance.** Windows Sandbox reste la seule isolation.
   La documentation du toolkit doit le dire dans les mêmes termes que le
   POC.
+- **Nettoyage de `rx\`.** Cette règle remplace celle du POC (« le
+  nettoyage ne descend jamais dans une arborescence modifiable par la
+  sandbox »), qui laissait une session impossible à supprimer (et bloquait
+  tout `start` suivant) dès que la sandbox créait un sous-dossier dans
+  `rx\` :
+  - `agent\` et `tx\` (en lecture seule dans la sandbox) sont vidés sans
+    entrer dans aucun sous-dossier.
+  - `rx\` n'est supprimé avec ses sous-dossiers qu'une fois que plus rien
+    ne peut y écrire : `wsb.exe` ne liste plus la sandbox, ou le processus
+    de l'agent local est terminé. En mode manuel, ou quand ce n'est pas
+    confirmé, seuls ses fichiers et liens de premier niveau sont supprimés.
+  - Un lien, une jonction ou tout autre point d'analyse (reparse point) est
+    supprimé en tant que lien ; sa cible n'est jamais suivie. On n'entre
+    dans un dossier que par un handle ouvert avec
+    `FILE_FLAG_OPEN_REPARSE_POINT` et sans `FILE_SHARE_DELETE`, vérifié
+    comme dossier ordinaire : il ne peut pas être remplacé par une
+    jonction pendant qu'on le vide, et le parcours ne sort jamais du
+    dossier de session. L'attribut lecture seule est retiré sur l'entrée
+    elle-même, jamais sur la cible d'un lien.
+  - Le parcours est borné comme l'analyse du garde-disque : 32 niveaux de
+    sous-dossiers et 100000 entrées au plus.
+  - Ce qui reste dans `rx\` (un sous-dossier qui peut encore être écrit,
+    une arborescence hors bornes, des fichiers encore en échec après le
+    délai de nouvelle tentative) est déplacé, par un seul renommage dans
+    le dossier home du bridge, vers `quarantine\<session>-rx`. L'état de
+    session est alors supprimé quand même, et `stop` (ou le
+    `guard-stop.txt` du garde-disque) indique le chemin. Rien ne supprime
+    ni n'ouvre le dossier de quarantaine : l'utilisateur l'examine et le
+    supprime à la main.
 
 ## 8. Tests et release
 

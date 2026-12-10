@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-    LocalFree, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows_sys::Win32::Security::Authorization::{
@@ -53,8 +53,9 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenMutexW, OpenProcessToken,
-    OpenThread, ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenMutexW, OpenProcess,
+    OpenProcessToken, OpenThread, PROCESS_SYNCHRONIZE, ResumeThread, THREAD_SUSPEND_RESUME,
+    WaitForSingleObject,
 };
 
 fn wide(s: &OsStr) -> Vec<u16> {
@@ -291,6 +292,27 @@ pub fn wait_for_process(child: &std::process::Child, timeout: Duration) -> bool 
     use std::os::windows::io::AsRawHandle as _;
     let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
     unsafe { WaitForSingleObject(child.as_raw_handle() as HANDLE, ms) == WAIT_OBJECT_0 }
+}
+
+/// Wait until the process with this id is gone or `timeout` elapses.
+/// Returns true only if it is known to be gone: no process has this id, or
+/// the one that has it exited. A process that cannot be opened (access
+/// denied) counts as still running, and so does a reused id: callers use
+/// the answer to relax a safety check, so every doubt keeps it.
+pub fn wait_pid_exit(pid: u32, timeout: Duration) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if h.is_null() {
+        return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+    }
+    let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+    let gone = unsafe { WaitForSingleObject(h, ms) } == WAIT_OBJECT_0;
+    unsafe {
+        CloseHandle(h);
+    }
+    gone
 }
 
 /// Resume every thread of a process created with CREATE_SUSPENDED.

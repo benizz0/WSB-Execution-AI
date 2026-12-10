@@ -336,6 +336,80 @@ fn stop_cleans_up() {
     wait_gone(s.guard_pid, "disk guard");
 }
 
+fn mklink_junction(link: &Path, target: &Path) {
+    let ok = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "mklink /J {} failed", link.display());
+}
+
+#[test]
+fn stop_removes_sandbox_sub_folders_and_next_start_works() {
+    let s = Session::start("rxtree", &[]);
+    assert_eq!(code(&s.exec(&["exit 0"])), 0);
+    // What a sandbox process could leave in rx: nested folders, and
+    // junctions to host folders whose content must survive the cleanup.
+    let outside = home_for("rxtree-outside");
+    std::fs::write(outside.join("keep.txt"), b"host data").unwrap();
+    let rx = s.root.join("rx");
+    std::fs::create_dir_all(rx.join("sub").join("deeper")).unwrap();
+    std::fs::write(rx.join("sub").join("file"), b"x").unwrap();
+    std::fs::write(rx.join("sub").join("deeper").join("ro"), b"y").unwrap();
+    let mut p = std::fs::metadata(rx.join("sub").join("deeper").join("ro"))
+        .unwrap()
+        .permissions();
+    p.set_readonly(true);
+    std::fs::set_permissions(rx.join("sub").join("deeper").join("ro"), p).unwrap();
+    mklink_junction(&rx.join("link"), &outside);
+    mklink_junction(&rx.join("sub").join("link"), &outside);
+
+    let o = s.stop();
+    assert!(o.status.success(), "stop failed: {}", text(&o.stderr));
+    assert!(!s.root.exists(), "session dir still present");
+    assert!(!s.home.join("session.state").exists());
+    assert!(
+        outside.join("keep.txt").is_file(),
+        "a junction target was deleted"
+    );
+    wait_gone(s.agent_pid, "agent");
+    wait_gone(s.guard_pid, "disk guard");
+
+    // The next session starts normally in the same home.
+    let o = cmd(&s.home)
+        .args(["start", "--local", "--handshake-timeout", "20"])
+        .args(["--min-free-space", "1048576"])
+        .output()
+        .unwrap();
+    let out = text(&o.stdout);
+    let pid = |p: &str, sep: char| -> u32 {
+        out.lines()
+            .find_map(|l| l.strip_prefix(p))
+            .and_then(|v| v.split(sep).next())
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    // Owns the second session: stopped (and its processes killed) on drop.
+    let next = Session {
+        home: s.home.clone(),
+        root: PathBuf::new(),
+        agent_pid: pid("agent: pid ", ' '),
+        guard_pid: pid("disk guard: pid ", ','),
+    };
+    assert!(
+        o.status.success(),
+        "second start failed: {out}\n{}",
+        text(&o.stderr)
+    );
+    assert_eq!(code(&next.exec(&["exit 7"])), 7);
+    drop(next);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
 #[test]
 fn start_refuses_low_free_space() {
     let home = home_for("lowfree");

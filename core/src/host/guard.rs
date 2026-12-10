@@ -337,9 +337,16 @@ pub fn run(home: &Path, root: &Path, created: u64, limits: GuardLimits, interval
             // wsb.exe sessions: stop the sandbox at once. Other modes have no
             // sandbox id: ask the agent to exit (manual mode: power off).
             let graceful = st.mode != client::SessionMode::Wsb;
-            if let Err(e) = client::stop_session(home, &st, graceful) {
-                note.push_str(&format!("\ncleanup incomplete: {e}"));
-                let _ = fs::write(stop_file(home), &note);
+            match client::stop_session(home, &st, graceful) {
+                Ok(None) => {}
+                Ok(Some(q)) => {
+                    note.push_str(&format!("\nsandbox files moved to {}", q.display()));
+                    let _ = fs::write(stop_file(home), &note);
+                }
+                Err(e) => {
+                    note.push_str(&format!("\ncleanup incomplete: {e}"));
+                    let _ = fs::write(stop_file(home), &note);
+                }
             }
             return;
         }
