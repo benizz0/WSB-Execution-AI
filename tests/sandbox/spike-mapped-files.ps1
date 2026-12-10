@@ -20,6 +20,9 @@
 #        [-SmallRuns 20] [-RenameRuns 10] [-RenameMiB 8] [-BigMiB 100]
 #        [-BurstCount 1000] [-Out results.txt] [-GuestNoSmbCache]
 # Needs no active session; starts one and stops it at the end.
+# Host side needs PowerShell 7 (pwsh); the guest side runs on the Windows
+# PowerShell 5.1 of the sandbox.
+#Requires -Version 7.0
 param(
     [string]$Exe = "$PSScriptRoot\..\..\tools\bin\wsb-toolkit.exe",
     [int]$SmallRuns = 20,
@@ -225,6 +228,9 @@ $swStart = [Diagnostics.Stopwatch]::StartNew()
 if ($LASTEXITCODE -ne 0) { throw "start failed ($LASTEXITCODE)" }
 Log "start: $([math]::Round($swStart.Elapsed.TotalSeconds, 1)) s"
 
+# From here on the session must be stopped whatever fails (see finally).
+$proc = $null
+try {
 $sessions = Join-Path $env:USERPROFILE '.wsb-bridge\sessions'
 $session = Get-ChildItem $sessions -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 $hRx = Join-Path $session.FullName 'rx'
@@ -255,7 +261,6 @@ function Parse([string]$r) {
     $h
 }
 
-try {
     if ((Recv) -ne 'HELLO') { throw 'unexpected first line from the guest' }
     Send 'smbinfo'; Log "guest $(Recv)"
     if ($GuestNoSmbCache) { Send 'smbnocache'; [void](Recv); Send 'smbinfo'; Log "guest after change: $(Recv)" }
@@ -391,7 +396,7 @@ try {
     Log 'Raw:'
     $results | ForEach-Object { Log ($_ | ConvertTo-Json -Compress) }
 } finally {
-    if (-not $proc.HasExited) { try { $proc.Kill() } catch {} }
+    if ($proc -and -not $proc.HasExited) { try { $proc.Kill() } catch {} }
     & $Exe stop
     Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
     if ($Out) { $lines | Set-Content -Path $Out -Encoding UTF8 }
