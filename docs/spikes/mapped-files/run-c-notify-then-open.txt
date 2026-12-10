@@ -1,0 +1,118 @@
+start: 6 s
+guest SMB FileNotFoundCacheLifetime=5 DirectoryCacheLifetime=10 FileInfoCacheLifetime=10
+clock: guest - host = 3,96 ms, min round trip 37,57 ms, so lags are +/- 18,78 ms
+h2g rename into the mapped root: FAILED, HRESULT 0x80070020
+guest cleanup: DELETED True
+
+Lags in ms after the end of the writer's last write (negative = seen before the write ended, or clock error of +/- 18.78 ms).
+never = not seen within the timeout.
+g2h  burst 1000 x 1 KiB         n=1   ok min 144,5 p50 144,5 max 144,5; first min -1 888,5 p50 -1 888,5 max -1 888,5; all min 12,7 p50 12,7 max 12,7; verified 1000/1000, bad reads 0
+g2h  large 100 MiB              n=1   exists min -208,2 p50 -208,2 max -208,2; full min 11,8 p50 11,8 max 11,8; ok min 152,1 p50 152,1 max 152,1; runs with partial sizes seen 1/1; full-size reads with wrong content 0
+g2h  rename 8 MiB               n=10  exists min 11,2 p50 12,0 max 28,4; full min 11,2 p50 12,1 max 28,4; ok min 22,1 p50 25,0 max 39,2; runs with partial sizes seen 0/10; full-size reads with wrong content 0; renames retried 0/10 (attempts/ms: )
+g2h  small 4 KiB                n=20  exists min 0,5 p50 10,3 max 11,3; full min 1,7 p50 11,6 max 18,2; ok min 11,6 p50 13,0 max 22,4; runs with partial sizes seen 20/20; full-size reads with wrong content 0
+h2g  burst 1000 x 1 KiB         n=1   ok min 5 227,3 p50 5 227,3 max 5 227,3; first min 4 364,8 p50 4 364,8 max 4 364,8; all min 4 364,9 p50 4 364,9 max 4 364,9; verified 1000/1000, bad reads 0
+h2g  large 100 MiB              n=1   exists min 4 928,7 p50 4 928,7 max 4 928,7; full min 4 928,7 p50 4 928,7 max 4 928,7; ok min 5 304,5 p50 5 304,5 max 5 304,5; runs with partial sizes seen 0/1; full-size reads with wrong content 0
+h2g  notify-then-open 100 MiB   n=1   exists min 88,0 p50 88,0 max 88,0; full min 88,1 p50 88,1 max 88,1; ok min 351,7 p50 351,7 max 351,7; runs with partial sizes seen 0/1; full-size reads with wrong content 0; renames retried 0/1 (attempts/ms: )
+h2g  notify-then-open 4 KiB     n=20  exists min 12,4 p50 24,4 max 32,4; full min 12,5 p50 24,4 max 32,4; ok min 15,1 p50 27,3 max 35,2; runs with partial sizes seen 0/20; full-size reads with wrong content 0; renames retried 0/20 (attempts/ms: )
+h2g  notify-then-open 8 MiB     n=10  exists min -0,1 p50 30,4 max 34,5; full min -0,0 p50 30,4 max 34,5; ok min 13,2 p50 45,3 max 48,7; runs with partial sizes seen 0/10; full-size reads with wrong content 0; renames retried 0/10 (attempts/ms: )
+h2g  recreate same name 4 KiB   n=1   exists min 4 990,3 p50 4 990,3 max 4 990,3; full min 4 990,3 p50 4 990,3 max 4 990,3; ok min 4 992,1 p50 4 992,1 max 4 992,1; runs with partial sizes seen 0/1; full-size reads with wrong content 0
+h2g  rename 8 MiB (subfolder)   n=10  exists min 4 950,7 p50 4 966,3 max 4 977,1; full min 4 950,7 p50 4 966,3 max 4 977,1; ok min 4 982,0 p50 4 990,5 max 5 002,8; runs with partial sizes seen 0/10; full-size reads with wrong content 0; renames retried 0/10 (attempts/ms: )
+h2g  small 4 KiB                n=20  exists min 2,4 p50 4 981,2 max 4 996,8; full min 21,9 p50 4 981,2 max 4 996,9; ok min 90,5 p50 4 983,9 max 4 999,7; runs with partial sizes seen 0/20; full-size reads with wrong content 0
+
+Raw:
+{"case":"small 4 KiB","dir":"h2g","run":0,"exists":2.3608,"full":21.8988,"ok":90.5028,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":1,"exists":4989.1543,"full":4989.2097,"ok":4992.4164,"sizes":"4096","mismatches":"0","errors":"0","polls":"15308","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":2,"exists":4982.9046,"full":4982.9494,"ok":4985.608,"sizes":"4096","mismatches":"0","errors":"0","polls":"15582","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":3,"exists":4976.2795,"full":4976.3217,"ok":4980.4567,"sizes":"4096","mismatches":"0","errors":"0","polls":"15536","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":4,"exists":4989.0346,"full":4989.0717,"ok":4991.5949,"sizes":"4096","mismatches":"0","errors":"0","polls":"15419","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":5,"exists":4969.8905,"full":4969.9566,"ok":4972.6614,"sizes":"4096","mismatches":"0","errors":"0","polls":"15676","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":6,"exists":4985.761,"full":4985.8038,"ok":4987.6119,"sizes":"4096","mismatches":"0","errors":"0","polls":"15617","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":7,"exists":4971.335,"full":4971.4117,"ok":4974.1615,"sizes":"4096","mismatches":"0","errors":"0","polls":"15631","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":8,"exists":4981.1818,"full":4981.2222,"ok":4983.8991,"sizes":"4096","mismatches":"0","errors":"0","polls":"15733","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":9,"exists":4987.4734,"full":4987.5113,"ok":4989.5897,"sizes":"4096","mismatches":"0","errors":"0","polls":"15609","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":10,"exists":4968.9411,"full":4968.9722,"ok":4970.5438,"sizes":"4096","mismatches":"0","errors":"0","polls":"15500","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":11,"exists":4986.6674,"full":4986.6973,"ok":4988.8189,"sizes":"4096","mismatches":"0","errors":"0","polls":"15551","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":12,"exists":4984.4504,"full":4984.5119,"ok":4987.3658,"sizes":"4096","mismatches":"0","errors":"0","polls":"15537","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":13,"exists":4972.6818,"full":4972.7121,"ok":4974.2649,"sizes":"4096","mismatches":"0","errors":"0","polls":"16894","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":14,"exists":4981.0566,"full":4981.0892,"ok":4983.476,"sizes":"4096","mismatches":"0","errors":"0","polls":"14977","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":15,"exists":4979.6621,"full":4979.7047,"ok":4982.3697,"sizes":"4096","mismatches":"0","errors":"0","polls":"15257","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":16,"exists":4996.8425,"full":4996.8928,"ok":4999.6732,"sizes":"4096","mismatches":"0","errors":"0","polls":"15704","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":17,"exists":4986.286,"full":4986.3221,"ok":4987.9983,"sizes":"4096","mismatches":"0","errors":"0","polls":"14954","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":18,"exists":4987.6984,"full":4987.7311,"ok":4989.4073,"sizes":"4096","mismatches":"0","errors":"0","polls":"15806","rename":"-"}
+{"case":"small 4 KiB","dir":"h2g","run":19,"exists":4975.4534,"full":4975.5062,"ok":4977.8609,"sizes":"4096","mismatches":"0","errors":"0","polls":"15469","rename":"-"}
+{"case":"rename 8 MiB (subfolder)","dir":"h2g","run":0,"exists":4950.7149,"full":4950.744,"ok":4982.0187,"sizes":"8388608","mismatches":"0","errors":"0","polls":"15131","rename":"1/3"}
+{"case":"rename 8 MiB (subfolder)","dir":"h2g","run":1,"exists":4965.9282,"full":4965.9929,"ok":4990.5142,"sizes":"8388608","mismatches":"0","errors":"0","polls":"15494","rename":"1/1"}
+{"case":"rename 8 MiB (subfolder)","dir":"h2g","run":2,"exists":4955.1548,"full":4955.2079,"ok":4983.9813,"sizes":"8388608","mismatches":"0","errors":"0","polls":"15344","rename":"1/1"}
+{"case":"rename 8 MiB (subfolder)","dir":"h2g","run":3,"exists":4971.8854,"full":4971.9309,"ok":5000.134,"sizes":"8388608","mismatches":"0","errors":"0","polls":"15687","rename":"1/1"}
+{"case":"rename 8 MiB (subfolder)","dir":"h2g","run":4,"exists":4977.1044,"full":4977.1423,"ok":5000.6397,"sizes":"8388608","mismatches":"0","errors":"0","polls":"15596","rename":"1/1"}
+{"case":"rename 8 MiB (subfolder)","dir":"h2g","run":5,"exists":4966.2934,"full":4966.3292,"ok":4985.8995,"sizes":"8388608","mismatches":"0","errors":"0","polls":"16309","rename":"1/1"}
+{"case":"rename 8 MiB (subfolder)","dir":"h2g","run":6,"exists":4966.52,"full":4966.5546,"ok":5002.7688,"sizes":"8388608","mismatches":"0","errors":"0","polls":"15349","rename":"1/1"}
+{"case":"rename 8 MiB (subfolder)","dir":"h2g","run":7,"exists":4966.6545,"full":4966.6934,"ok":4998.1664,"sizes":"8388608","mismatches":"0","errors":"0","polls":"15317","rename":"1/1"}
+{"case":"rename 8 MiB (subfolder)","dir":"h2g","run":8,"exists":4958.7666,"full":4958.7918,"ok":4982.4694,"sizes":"8388608","mismatches":"0","errors":"0","polls":"15536","rename":"1/0"}
+{"case":"rename 8 MiB (subfolder)","dir":"h2g","run":9,"exists":4968.9784,"full":4969.0258,"ok":4995.7641,"sizes":"8388608","mismatches":"0","errors":"0","polls":"15248","rename":"1/1"}
+{"case":"large 100 MiB","dir":"h2g","run":0,"exists":4928.6807,"full":4928.7383,"ok":5304.544,"sizes":"104857600","mismatches":"0","errors":"0","polls":"15203","rename":"-"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":0,"exists":16.9571,"full":16.9896,"ok":19.7783,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/1"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":1,"exists":24.3898,"full":24.4205,"ok":27.3308,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":2,"exists":25.4186,"full":25.4502,"ok":28.0944,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":3,"exists":22.9093,"full":22.9413,"ok":25.5388,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":4,"exists":21.8482,"full":21.8863,"ok":25.015,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":5,"exists":18.904,"full":18.9809,"ok":22.0445,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/1"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":6,"exists":16.8333,"full":16.8774,"ok":19.4886,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":7,"exists":12.4214,"full":12.4525,"ok":15.0869,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/1"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":8,"exists":30.4571,"full":30.4874,"ok":32.4925,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":9,"exists":28.8034,"full":29.0623,"ok":31.6126,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":10,"exists":23.0915,"full":23.1243,"ok":25.1696,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":11,"exists":18.5866,"full":18.618,"ok":20.8131,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":12,"exists":14.7321,"full":14.7631,"ok":16.819,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":13,"exists":31.4439,"full":31.4839,"ok":34.0244,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":14,"exists":27.649,"full":27.6897,"ok":30.2711,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/1"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":15,"exists":26.0604,"full":26.1154,"ok":29.2278,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/1"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":16,"exists":28.5448,"full":28.595,"ok":32.1026,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/1"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":17,"exists":31.8779,"full":31.9143,"ok":34.7127,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/1"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":18,"exists":32.3562,"full":32.3892,"ok":35.1758,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 4 KiB","dir":"h2g","run":19,"exists":30.584,"full":30.6124,"ok":32.9138,"sizes":"4096","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 8 MiB","dir":"h2g","run":0,"exists":33.1968,"full":33.2414,"ok":48.3196,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 8 MiB","dir":"h2g","run":1,"exists":34.5162,"full":34.5497,"ok":48.316,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 8 MiB","dir":"h2g","run":2,"exists":32.9021,"full":32.934,"ok":48.6551,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1","rename":"1/1"}
+{"case":"notify-then-open 8 MiB","dir":"h2g","run":3,"exists":-0.0758,"full":-0.0457,"ok":13.217,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1","rename":"1/1"}
+{"case":"notify-then-open 8 MiB","dir":"h2g","run":4,"exists":12.9421,"full":12.9707,"ok":28.1379,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 8 MiB","dir":"h2g","run":5,"exists":30.411,"full":30.4401,"ok":46.0864,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1","rename":"1/1"}
+{"case":"notify-then-open 8 MiB","dir":"h2g","run":6,"exists":28.4561,"full":28.4915,"ok":42.3214,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 8 MiB","dir":"h2g","run":7,"exists":31.5553,"full":31.5889,"ok":45.3461,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 8 MiB","dir":"h2g","run":8,"exists":33.2391,"full":33.3629,"ok":48.6961,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"notify-then-open 8 MiB","dir":"h2g","run":9,"exists":10.1574,"full":10.1863,"ok":25.4067,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1","rename":"1/1"}
+{"case":"notify-then-open 100 MiB","dir":"h2g","run":0,"exists":88.0331,"full":88.0749,"ok":351.7337,"sizes":"104857600","mismatches":"0","errors":"0","polls":"1","rename":"1/0"}
+{"case":"burst 1000 x 1 KiB","dir":"h2g","run":0,"ok":5227.2634,"first":4364.8216,"all":4364.8585,"verified":"1000/1000","badreads":"0","polls":"41772"}
+{"case":"recreate same name 4 KiB","dir":"h2g","run":0,"exists":4990.2918,"full":4990.3212,"ok":4992.0833,"sizes":"4096","mismatches":"0","errors":"0","polls":"15287","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":0,"exists":10.0933,"full":18.1792,"ok":22.3831,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"687","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":1,"exists":11.0909,"full":11.7633,"ok":13.836,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"519","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":2,"exists":9.6884,"full":10.6994,"ok":12.3526,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"786","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":3,"exists":10.9173,"full":11.8833,"ok":13.0565,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"610","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":4,"exists":10.125,"full":11.0675,"ok":12.1437,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"741","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":5,"exists":9.8475,"full":10.7426,"ok":12.1622,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"948","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":6,"exists":9.1353,"full":10.1586,"ok":11.5602,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"661","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":7,"exists":10.3224,"full":11.1738,"ok":12.4702,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"604","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":8,"exists":10.8172,"full":12.0104,"ok":12.9839,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"1051","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":9,"exists":9.9735,"full":10.7977,"ok":12.1483,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"1120","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":10,"exists":11.0524,"full":11.9321,"ok":13.3967,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"1077","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":11,"exists":11.075,"full":11.9988,"ok":13.4872,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"1002","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":12,"exists":10.8029,"full":11.9627,"ok":13.5899,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"917","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":13,"exists":11.0622,"full":12.0495,"ok":13.6038,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"1419","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":14,"exists":4.5043,"full":5.1391,"ok":12.0792,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"889","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":15,"exists":0.5004,"full":1.713,"ok":12.313,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"1191","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":16,"exists":10.706,"full":11.9019,"ok":13.6099,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"956","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":17,"exists":10.2124,"full":10.9033,"ok":12.5582,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"1001","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":18,"exists":10.7805,"full":11.6392,"ok":13.1184,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"849","rename":"-"}
+{"case":"small 4 KiB","dir":"g2h","run":19,"exists":11.2965,"full":11.9161,"ok":13.7934,"sizes":"0,4096","mismatches":"0","errors":"0","polls":"1364","rename":"-"}
+{"case":"rename 8 MiB","dir":"g2h","run":0,"exists":11.1948,"full":11.2135,"ok":24.1322,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1355","rename":"1/5"}
+{"case":"rename 8 MiB","dir":"g2h","run":1,"exists":12.2715,"full":12.3025,"ok":27.2201,"sizes":"8388608","mismatches":"0","errors":"0","polls":"588","rename":"1/2"}
+{"case":"rename 8 MiB","dir":"g2h","run":2,"exists":11.755,"full":11.8194,"ok":22.2211,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1237","rename":"1/4"}
+{"case":"rename 8 MiB","dir":"g2h","run":3,"exists":28.4112,"full":28.433,"ok":39.1668,"sizes":"8388608","mismatches":"0","errors":"0","polls":"509","rename":"1/5"}
+{"case":"rename 8 MiB","dir":"g2h","run":4,"exists":12.1099,"full":12.1559,"ok":27.3886,"sizes":"8388608","mismatches":"0","errors":"0","polls":"355","rename":"1/3"}
+{"case":"rename 8 MiB","dir":"g2h","run":5,"exists":11.8378,"full":11.8548,"ok":23.4549,"sizes":"8388608","mismatches":"0","errors":"0","polls":"478","rename":"1/3"}
+{"case":"rename 8 MiB","dir":"g2h","run":6,"exists":12.4171,"full":12.545,"ok":28.5553,"sizes":"8388608","mismatches":"0","errors":"0","polls":"390","rename":"1/2"}
+{"case":"rename 8 MiB","dir":"g2h","run":7,"exists":12.0741,"full":12.1113,"ok":26.6986,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1347","rename":"1/3"}
+{"case":"rename 8 MiB","dir":"g2h","run":8,"exists":11.9547,"full":11.9838,"ok":25.0446,"sizes":"8388608","mismatches":"0","errors":"0","polls":"594","rename":"1/3"}
+{"case":"rename 8 MiB","dir":"g2h","run":9,"exists":12.0324,"full":12.0903,"ok":22.0735,"sizes":"8388608","mismatches":"0","errors":"0","polls":"1429","rename":"1/3"}
+{"case":"large 100 MiB","dir":"g2h","run":0,"exists":-208.2278,"full":11.7904,"ok":152.0738,"sizes":"0,1048576,2097152,3145728,4194304,5242880,6291456,7340032,8388608,9437184,10485760,11534336,12582912,13631488,14680064,15728640,16777216,17825792,18874368,19922944,20971520,22020096,23068672,24117248,25165824,26214400,27262976,28311552,29360128,30408704,31457280,32505856,33554432,34603008,35651584,36700160,37748736,38797312,39845888,40894464","mismatches":"0","errors":"0","polls":"3132","rename":"-"}
+{"case":"burst 1000 x 1 KiB","dir":"g2h","run":0,"ok":144.4542,"first":-1888.5377,"all":12.699,"verified":"1000/1000","badreads":"0","polls":"3319"}
