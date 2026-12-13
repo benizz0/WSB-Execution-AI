@@ -123,7 +123,15 @@ fn scan_usage_bounded(dir: &Path, max_entries: u64, max_depth: usize) -> Result<
     // `plain`: size of a file, `None` for a directory (no unnamed stream).
     let add_streams = |u: &mut Usage, path: &Path, plain: Option<u64>| -> Result<(), String> {
         let left = max_entries.saturating_sub(u.entries).min(u32::MAX as u64) as u32;
-        let (bytes, streams) = match win::stream_sizes(path, left) {
+        // The unnamed stream of a file is already counted as its entry: allow
+        // it on top of the budget, so a truncated listing always ends above
+        // the bound (an error) instead of exactly at it with streams unseen.
+        let budget = if plain.is_some() {
+            left.saturating_add(1)
+        } else {
+            left
+        };
+        let (bytes, streams) = match win::stream_sizes(path, budget) {
             Ok(v) => v,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(_) => (plain.unwrap_or(0), u32::from(plain.is_some())),
@@ -418,6 +426,24 @@ mod tests {
         // a.bin, its stream, sub, its stream, the stream of the root.
         assert_eq!(u.entries, 5, "{u:?}");
         assert!(scan_usage_bounded(&d, 4, 8).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stream_listing_cut_by_the_entry_bound_is_a_violation() {
+        // The last file fills the entry budget: its alternate stream must
+        // either be measured or make the scan fail, never be skipped.
+        let d = tmp("ads-bound");
+        fs::write(d.join("f0"), b"x").unwrap();
+        fs::write(d.join("f1"), b"x").unwrap();
+        fs::write(d.join("f2"), b"x").unwrap();
+        fs::write(d.join("f2:big"), vec![0u8; 100_000]).unwrap();
+        let err = scan_usage_bounded(&d, 3, 8).unwrap_err();
+        assert!(err.contains("more than 3"), "{err}");
+        // One more entry of budget: the stream is measured.
+        let u = scan_usage_bounded(&d, 4, 8).unwrap();
+        assert_eq!(u.bytes, 100_003, "{u:?}");
+        assert_eq!(u.entries, 4, "{u:?}");
         let _ = fs::remove_dir_all(&d);
     }
 
