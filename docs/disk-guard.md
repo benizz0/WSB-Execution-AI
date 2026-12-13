@@ -45,8 +45,12 @@ Every interval, the guard:
 On the first violation it writes the reason to `<home>\guard-stop.txt` and
 stops the session like `stop` does: a `wsb.exe` session is stopped at once
 (`wsb stop`), the other modes ask the agent to exit (manual mode: the
-agent powers the sandbox off). Then the session files are removed. The next
-CLI command that needs a session prints the reason:
+agent powers the sandbox off). Then the session files are removed. If the
+stop fails (for example `wsb.exe` errors), the session stays active: the
+guard keeps retrying, with pauses growing from 1 s to at most 30 s, until
+the session is stopped (by the guard or by someone else), and appends each
+failure to `guard-stop.txt`. The next CLI command that needs a session
+prints the reason:
 
 ```text
 wsb-toolkit: no active session; run `wsb-toolkit start` (last session ... stopped

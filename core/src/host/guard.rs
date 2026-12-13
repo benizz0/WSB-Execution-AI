@@ -315,6 +315,46 @@ pub fn run_cli(a: &mut Args) -> Result<i32, String> {
     Ok(0)
 }
 
+/// Longest pause between two attempts to stop a session.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Pause before stop attempt `attempt + 1`: grows with the attempts, at
+/// least one second, at most [`MAX_RETRY_DELAY`].
+fn retry_delay(interval: Duration, attempt: u32) -> Duration {
+    interval
+        .max(Duration::from_secs(1))
+        .saturating_mul(attempt.max(1))
+        .min(MAX_RETRY_DELAY)
+}
+
+/// Stop a session that crossed a limit, retrying until it is stopped or no
+/// longer the active session (`current` returns `None`: stopped or replaced
+/// by someone else). A failed stop leaves the session active (its state is
+/// only removed on success), so giving up would leave the sandbox running
+/// unguarded.
+fn enforce_stop<S>(
+    mut current: impl FnMut() -> Option<S>,
+    mut stop: impl FnMut(&S) -> Result<Option<PathBuf>, String>,
+    mut record: impl FnMut(&str),
+    mut pause: impl FnMut(u32),
+) {
+    let mut attempt = 0u32;
+    while let Some(s) = current() {
+        attempt = attempt.saturating_add(1);
+        match stop(&s) {
+            Ok(None) => return,
+            Ok(Some(q)) => {
+                record(&format!("sandbox files moved to {}", q.display()));
+                return;
+            }
+            Err(e) => {
+                record(&format!("stop attempt {attempt} failed, retrying: {e}"));
+                pause(attempt);
+            }
+        }
+    }
+}
+
 /// Guard loop. Returns when the session is gone, replaced, or stopped by
 /// the guard itself.
 pub fn run(home: &Path, root: &Path, created: u64, limits: GuardLimits, interval: Duration) {
@@ -345,17 +385,19 @@ pub fn run(home: &Path, root: &Path, created: u64, limits: GuardLimits, interval
             // wsb.exe sessions: stop the sandbox at once. Other modes have no
             // sandbox id: ask the agent to exit (manual mode: power off).
             let graceful = st.mode != client::SessionMode::Wsb;
-            match client::stop_session(home, &st, graceful) {
-                Ok(None) => {}
-                Ok(Some(q)) => {
-                    note.push_str(&format!("\nsandbox files moved to {}", q.display()));
+            enforce_stop(
+                || match SessionState::load(home) {
+                    Ok(Some(s)) if s.root == root && s.created == created => Some(s),
+                    _ => None,
+                },
+                |s| client::stop_session(home, s, graceful),
+                |line| {
+                    note.push('\n');
+                    note.push_str(line);
                     let _ = fs::write(stop_file(home), &note);
-                }
-                Err(e) => {
-                    note.push_str(&format!("\ncleanup incomplete: {e}"));
-                    let _ = fs::write(stop_file(home), &note);
-                }
-            }
+                },
+                |attempt| std::thread::sleep(retry_delay(interval, attempt)),
+            );
             return;
         }
         std::thread::sleep(interval);
@@ -427,6 +469,59 @@ mod tests {
         assert_eq!(u.entries, 5, "{u:?}");
         assert!(scan_usage_bounded(&d, 4, 8).is_err());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn failed_stop_is_retried_until_the_session_ends() {
+        use std::cell::Cell;
+        // Stop fails twice, then succeeds.
+        let (active, calls, pauses) = (Cell::new(true), Cell::new(0), Cell::new(0));
+        let mut log = Vec::new();
+        enforce_stop(
+            || active.get().then_some(()),
+            |_| {
+                calls.set(calls.get() + 1);
+                if calls.get() < 3 {
+                    Err("wsb list failed".into())
+                } else {
+                    active.set(false);
+                    Ok(None)
+                }
+            },
+            |l| log.push(l.to_string()),
+            |_| pauses.set(pauses.get() + 1),
+        );
+        assert_eq!((calls.get(), pauses.get()), (3, 2));
+        assert_eq!(log.len(), 2);
+        assert!(log[1].contains("attempt 2 failed"), "{log:?}");
+
+        // Someone else stops the session between two failed attempts.
+        let (active, calls) = (Cell::new(true), Cell::new(0));
+        enforce_stop(
+            || active.get().then_some(()),
+            |_| {
+                calls.set(calls.get() + 1);
+                Err("still running".into())
+            },
+            |_| {},
+            |_| active.set(false),
+        );
+        assert_eq!(calls.get(), 1);
+
+        // A session already gone is not stopped at all.
+        enforce_stop(|| None::<()>, |_| panic!("must not stop"), |_| {}, |_| {});
+    }
+
+    #[test]
+    fn retry_delay_grows_and_is_capped() {
+        let i = Duration::from_millis(100);
+        assert_eq!(retry_delay(i, 1), Duration::from_secs(1));
+        assert_eq!(retry_delay(i, 5), Duration::from_secs(5));
+        assert_eq!(retry_delay(i, 1000), MAX_RETRY_DELAY);
+        assert_eq!(
+            retry_delay(Duration::from_secs(2), 3),
+            Duration::from_secs(6)
+        );
     }
 
     #[test]
