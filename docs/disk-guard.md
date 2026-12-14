@@ -19,10 +19,12 @@ strengthen the isolation of Windows Sandbox.
 | `--max-session-bytes BYTES` | 4294967296 (4 GiB) | the session is stopped when the data under its `rx\` folder exceeds it |
 | `--guard-interval-ms N` | 1000 | interval between two checks (50 to 60000) |
 
-`--max-session-bytes` must be at least the transport limits plus 16 MiB
+`--max-session-bytes` must be at least the transport limits plus 80 MiB
 (`--max-file-size`, plus `--desktop-max-file-size` with `--desktop`): the
-transport files may legitimately grow to their limit. `start` refuses a
-smaller cap.
+transport files may legitimately grow to their limit, and the margin covers
+the logs (16 MiB) and one screenshot file of the largest accepted size
+(64 MiB) waiting in `rx\shots\` for the host to read and remove it.
+`start` refuses a smaller cap.
 
 Free space is the space available to the current user
 (`GetDiskFreeSpaceExW`), so NTFS quotas of the user are included.
