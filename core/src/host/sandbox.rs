@@ -28,6 +28,11 @@ pub const GUEST_INPUT_DIR: &str = r"C:\bridge\in";
 /// `--map-ro` mount points.
 pub const STAGING_DIR: &str = "staging";
 pub const GUEST_STAGING_DIR: &str = r"C:\bridge\in\staging";
+/// Folder of `rx\` where the agent publishes the files of `get`, one
+/// sub-folder per transfer: `<session>\rx\out` on the host,
+/// [`GUEST_OUT_DIR`] in the sandbox.
+pub const OUT_DIR: &str = "out";
+pub const GUEST_OUT_DIR: &str = r"C:\bridge\rx\out";
 pub const MAX_READ_ONLY_MAPS: usize = 16;
 pub const STREAM_FILE: &str = "stream.bin";
 pub const AGENT_LOG: &str = "agent.log";
@@ -105,6 +110,11 @@ impl SessionLayout {
     /// host only, read-only in the sandbox.
     pub fn staging_dir(&self) -> PathBuf {
         self.root.join(STAGING_DIR)
+    }
+    /// Files published by the agent for `get` (in `rx\`, written by the
+    /// sandbox).
+    pub fn out_dir(&self) -> PathBuf {
+        self.rx_dir().join(OUT_DIR)
     }
     pub fn tx_file(&self) -> PathBuf {
         self.tx_dir().join(STREAM_FILE)
