@@ -735,7 +735,8 @@ mod tests {
     fn mismatches_are_rejected_and_the_file_removed() {
         let d = tmp("mismatch");
         let data = png(1000);
-        let cases: Vec<(&str, Box<dyn Fn(&mut ImageFile, &mut Vec<u8>)>)> = vec![
+        type Change = Box<dyn Fn(&mut ImageFile, &mut Vec<u8>)>;
+        let cases: Vec<(&str, Change)> = vec![
             ("size", Box::new(|f, _| f.info.data_len += 1)),
             ("hash", Box::new(|f, _| f.sha256[0] ^= 1)),
             (
