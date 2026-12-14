@@ -521,9 +521,13 @@ pub(super) fn handshake(
 }
 
 impl Agent {
-    /// Queue a frame for the writer thread without blocking.
+    /// Queue a frame for the writer thread without blocking. Past
+    /// MAX_BACKLOG frames are dropped, except rotation notices: the writer
+    /// needs them to switch files, and a notice in the backlog is what
+    /// holds back the frames of the new segment (see `deferred`).
     fn send(&mut self, frame: Frame) {
-        if self.backlog.len() >= MAX_BACKLOG {
+        let notice = frame.stream_id == SESSION_STREAM && frame.msg_type == MessageType::Rotate;
+        if self.backlog.len() >= MAX_BACKLOG && !notice {
             log(&format!(
                 "stream {}: writer queue full, {:?} frame dropped",
                 frame.stream_id, frame.msg_type
@@ -962,6 +966,17 @@ mod tests {
         assert!(!agent.receive(hb.clone()));
         assert!(agent.deferred.is_empty());
         assert_eq!(rx.recv().unwrap(), hb);
+
+        // A full backlog drops other frames, never a rotation notice.
+        agent.send(output(1));
+        for _ in 0..MAX_BACKLOG {
+            agent.send(output(2));
+        }
+        assert_eq!(agent.backlog.len(), MAX_BACKLOG);
+        assert!(!agent.rotation_pending());
+        agent.send(notice.clone());
+        assert!(agent.rotation_pending());
+        assert_eq!(agent.backlog.back(), Some(&notice));
     }
 
     #[test]
