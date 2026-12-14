@@ -426,7 +426,19 @@ pub fn run(home: &Path, root: &Path, created: u64, limits: GuardLimits, interval
             let graceful = st.mode != client::SessionMode::Wsb;
             enforce_stop(
                 || probe(home, root, created),
-                |s| client::stop_session(home, s, graceful),
+                |_| {
+                    // Serialized with `start` and `stop`; the session is
+                    // probed again under the lock, so a session stopped or
+                    // replaced meanwhile is never torn down.
+                    let Some(_lock) = client::lifecycle_lock(home, Duration::from_secs(60))? else {
+                        return Err("another start or stop of this session home is running".into());
+                    };
+                    match probe(home, root, created) {
+                        Probe::Active(cur) => client::stop_session(home, &cur, graceful),
+                        Probe::Gone => Ok(None),
+                        Probe::Unknown => Err("session state unreadable".into()),
+                    }
+                },
                 |line| {
                     note.push('\n');
                     note.push_str(line);

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows_sys::Win32::Security::Authorization::{
@@ -54,8 +54,8 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenMutexW, OpenProcess,
-    OpenProcessToken, OpenThread, PROCESS_SYNCHRONIZE, ResumeThread, THREAD_SUSPEND_RESUME,
-    WaitForSingleObject,
+    OpenProcessToken, OpenThread, PROCESS_SYNCHRONIZE, ReleaseMutex, ResumeThread,
+    THREAD_SUSPEND_RESUME, WaitForSingleObject,
 };
 
 fn wide(s: &OsStr) -> Vec<u16> {
@@ -373,6 +373,41 @@ pub fn ctrl_c_flag() -> &'static AtomicBool {
 // ---------------------------------------------------------------------------
 // Single instance mutex
 // ---------------------------------------------------------------------------
+
+/// A named mutex owned by the current thread, released on drop. Not
+/// `Send`: a mutex must be released by the thread that acquired it.
+pub struct HeldMutex(HANDLE);
+
+impl Drop for HeldMutex {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// Acquire a named mutex shared between processes, waiting up to
+/// `timeout`. Returns `None` on timeout. A mutex abandoned by a process that
+/// died while holding it is acquired normally.
+pub fn lock_mutex(name: &str, timeout: Duration) -> io::Result<Option<HeldMutex>> {
+    let w = wide(OsStr::new(name));
+    let h = unsafe { CreateMutexW(null(), 0, w.as_ptr()) };
+    if h.is_null() {
+        return Err(last_error());
+    }
+    let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+    match unsafe { WaitForSingleObject(h, ms) } {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Some(HeldMutex(h))),
+        r => {
+            let e = (r != WAIT_TIMEOUT).then(last_error);
+            unsafe {
+                CloseHandle(h);
+            }
+            e.map_or(Ok(None), Err)
+        }
+    }
+}
 
 pub struct NamedMutex(HANDLE);
 

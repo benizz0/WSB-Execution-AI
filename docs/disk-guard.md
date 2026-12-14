@@ -67,6 +67,15 @@ when the guard is not running or a limit is crossed:
 disk guard: pid 28580 (running), free space 43.6 GiB (min 10.0 GiB), session 98.1 KiB of 4.0 GiB
 ```
 
+`start`, `stop` and each stop attempt of the guard hold a lifecycle lock
+shared by every process using the same bridge home (named mutex
+`Local\wsb-toolkit-lifecycle-<hash of the home path>`), and the guard
+checks under that lock that the session is still the one it watches. A
+teardown also removes the session state only while it still describes the
+session being stopped, so a late stop never deletes the state of a newer
+session. `start` and `stop` say so when they wait for the lock (at most
+15 minutes).
+
 A new `start` deletes `guard-stop.txt`. One guard at most runs per session
 (named mutex `Local\wsb-toolkit-guard-<session folder>`).
 

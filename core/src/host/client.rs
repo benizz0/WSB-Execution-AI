@@ -260,9 +260,58 @@ impl SessionState {
         }))
     }
 
-    fn remove(home: &Path) {
-        let _ = fs::remove_file(state_path(home));
+    /// Remove the state file, but only while it still describes this
+    /// session (same root and creation time): a stop that finishes late must
+    /// never delete the state of a session started after it.
+    fn remove_if_current(home: &Path, st: &SessionState) -> bool {
+        match Self::load(home) {
+            Ok(Some(cur)) if cur.root == st.root && cur.created == st.created => {
+                let _ = fs::remove_file(state_path(home));
+                true
+            }
+            _ => false,
+        }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle lock
+// ---------------------------------------------------------------------------
+
+/// How long `start` and `stop` wait for another lifecycle operation.
+const LIFECYCLE_WAIT: Duration = Duration::from_secs(15 * 60);
+
+fn lifecycle_mutex_name(home: &Path) -> String {
+    // FNV-1a of the lower-case home path: one lock per bridge home.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in home.to_string_lossy().to_lowercase().bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("Local\\wsb-toolkit-lifecycle-{h:016x}")
+}
+
+/// Cross-process lock of the session lifecycle of one bridge home. `start`,
+/// `stop` and each stop attempt of the disk guard hold it, so two of them
+/// never create or tear down sessions of the same home at once. `None` on
+/// timeout.
+pub(crate) fn lifecycle_lock(
+    home: &Path,
+    wait: Duration,
+) -> Result<Option<win::HeldMutex>, String> {
+    win::lock_mutex(&lifecycle_mutex_name(home), wait)
+        .map_err(|e| format!("cannot lock the session lifecycle: {e}"))
+}
+
+/// Lifecycle lock for a CLI command: says so when it has to wait.
+fn wait_lifecycle(home: &Path) -> Result<win::HeldMutex, String> {
+    if let Some(l) = lifecycle_lock(home, Duration::ZERO)? {
+        return Ok(l);
+    }
+    eprintln!("wsb-bridge: waiting for another start or stop of this session home to finish");
+    lifecycle_lock(home, LIFECYCLE_WAIT)?.ok_or_else(|| {
+        "another start or stop of this session home is still running; try again later".into()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -754,6 +803,7 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
     // output pipes open.
     win::disable_std_handle_inheritance();
     let home = sandbox::home_dir().map_err(|e| format!("cannot prepare home directory: {e}"))?;
+    let _lifecycle = wait_lifecycle(&home)?;
     if let Some(st) = SessionState::load(&home)? {
         if session_alive(&st) {
             return Err(format!(
@@ -1189,7 +1239,12 @@ fn teardown(home: &Path, st: &SessionState, graceful: bool) -> Result<Option<Pat
             q.display()
         );
     }
-    SessionState::remove(home);
+    if !SessionState::remove_if_current(home, st) {
+        eprintln!(
+            "wsb-bridge: session state left in place: it no longer describes {}",
+            st.root.display()
+        );
+    }
     Ok(quarantined)
 }
 
@@ -1220,6 +1275,7 @@ fn shutdown_agent(ch: &mut HostChannel, wait: Duration) -> Result<bool, String> 
 
 pub fn stop() -> Result<(), String> {
     let home = sandbox::home_dir().map_err(|e| e.to_string())?;
+    let _lifecycle = wait_lifecycle(&home)?;
     let st = SessionState::load(&home)?.ok_or_else(|| match guard::last_stop(&home) {
         Some(why) => format!("no active session (last {why})"),
         None => "no active session".into(),
@@ -1454,6 +1510,80 @@ mod tests {
         let mut out = Vec::new();
         sanitize_terminal(b"ok\x1b[2J\r\n\x07\tz\x7f\xc2\x9bx\xc3\xa9", &mut out);
         assert_eq!(out, b"ok^[[2J\r\n^G\tz^?^?x\xc3\xa9");
+    }
+
+    fn state(root: &Path, created: u64) -> SessionState {
+        let id = FileIdentity {
+            volume_serial: 1,
+            file_index: 2,
+        };
+        SessionState {
+            mode: SessionMode::Local,
+            sandbox_id: String::new(),
+            root: root.to_path_buf(),
+            tx_id: id,
+            rx_id: id,
+            max_file_size: 65536,
+            max_payload: 1024,
+            agent_pid: 0,
+            agent_info: String::new(),
+            created,
+            sandbox: SandboxOptions::default(),
+            desktop: None,
+            guard: None,
+        }
+    }
+
+    #[test]
+    fn late_teardown_keeps_a_newer_session_state() {
+        let home = std::env::temp_dir().join(format!("wsbb-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let old = state(&home.join("sessions").join("s-old"), 1);
+        let new = state(&home.join("sessions").join("s-new"), 2);
+        // A newer session was published: the old one must not remove it.
+        new.save(&home).unwrap();
+        assert!(!SessionState::remove_if_current(&home, &old));
+        let kept = SessionState::load(&home).unwrap().unwrap();
+        assert_eq!((kept.root, kept.created), (new.root.clone(), 2));
+        // Same root, other creation time: still another session.
+        assert!(!SessionState::remove_if_current(
+            &home,
+            &state(&new.root, 3)
+        ));
+        assert!(SessionState::remove_if_current(&home, &new));
+        assert!(SessionState::load(&home).unwrap().is_none());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn lifecycle_lock_is_exclusive_and_survives_a_dead_holder() {
+        let home = std::env::temp_dir().join(format!("wsbb-lock-{}", std::process::id()));
+        let held = lifecycle_lock(&home, Duration::ZERO).unwrap().unwrap();
+        let h2 = home.clone();
+        let other = std::thread::spawn(move || {
+            lifecycle_lock(&h2, Duration::from_millis(50))
+                .unwrap()
+                .is_some()
+        });
+        assert!(!other.join().unwrap(), "acquired while held");
+        drop(held);
+        // A holder thread that ends without releasing abandons the mutex:
+        // the next caller still gets it.
+        let h3 = home.clone();
+        std::thread::spawn(move || std::mem::forget(lifecycle_lock(&h3, Duration::ZERO)))
+            .join()
+            .unwrap();
+        assert!(
+            lifecycle_lock(&home, Duration::from_secs(5))
+                .unwrap()
+                .is_some()
+        );
+        // Homes differing only in case share the lock name.
+        assert_eq!(
+            lifecycle_mutex_name(Path::new(r"C:\Users\X\.wsb-bridge")),
+            lifecycle_mutex_name(Path::new(r"c:\users\x\.WSB-BRIDGE"))
+        );
     }
 
     #[test]
