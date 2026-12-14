@@ -89,15 +89,17 @@ $pk = Field $r 'path'
 $item = if ($pk) { Get-Item -LiteralPath $pk -ErrorAction SilentlyContinue } else { $null }
 Check 'get of a guest link brings its content' ($r.Code -eq 0 -and $item -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and [IO.File]::ReadAllText($pk) -eq "hello from the sandbox`r`n") $pk
 
-# 5. rx\out replaced by a junction in the sandbox: refused, target untouched.
-$r = Guest "New-Item -ItemType Directory -Force C:\wsb-get\elsewhere | Out-Null; if (Test-Path C:\bridge\rx\out) { Remove-Item -Recurse -Force C:\bridge\rx\out }; cmd /c mklink /J C:\bridge\rx\out C:\wsb-get\elsewhere"
-Check 'guest junction on rx\out' ($r.Code -eq 0)
+# 5. The sandbox cannot plant a link in rx\ (the mapping refuses to create
+# reparse points; the host checks for that case are covered by the unit
+# tests of host::retrieve), and it can remove rx\out: get recreates it.
+$r = Guest "New-Item -ItemType Directory -Force C:\wsb-get\elsewhere | Out-Null; cmd /c mklink /J C:\bridge\rx\jx C:\wsb-get\elsewhere; if (`$LASTEXITCODE -eq 0) { exit 0 }; cmd /c mklink /D C:\bridge\rx\dx C:\wsb-get\elsewhere; exit `$LASTEXITCODE"
+Check 'sandbox cannot create a junction or symbolic link in rx' ($r.Code -ne 0)
+$links = @(Get-ChildItem -Force -LiteralPath (Join-Path $session 'rx') | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })
+Check 'no reparse point in rx on the host' ($links.Count -eq 0)
+$r = Guest "Remove-Item -Recurse -Force C:\bridge\rx\out -ErrorAction Stop"
+Check 'sandbox removes rx\out' ($r.Code -eq 0)
 $r = Run @('get', 'C:\wsb-get\result.txt')
-Check 'get refused while rx\out is a junction' ($r.Code -eq 1 -and ($r.Out -join "`n") -match 'not a plain directory')
-Show $r
-$r = Guest "cmd /c rmdir C:\bridge\rx\out"
-$r = Run @('get', 'C:\wsb-get\result.txt')
-Check 'get works again once the junction is gone' ($r.Code -eq 0)
+Check 'get recreates rx\out' ($r.Code -eq 0)
 
 # 6. Refusals.
 $r = Run @('get', '--max-size', '1024', 'C:\wsb-get\large.bin')
