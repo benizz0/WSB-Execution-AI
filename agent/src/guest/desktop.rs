@@ -52,14 +52,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::GUID;
 
-use super::agent::{agent_info, handshake, instance_mutex_name};
+use super::agent::{
+    SegmentFiles, accept_rotation, agent_info, handshake, instance_mutex_name, open_segment,
+};
 use super::log;
 use crate::protocol::desktop::{
     DesktopRequest, DesktopResult, IMAGE_ID_LEN, ImageFile, ImageFormat, ImageInfo, MouseButton,
     SHOTS_DIR, image_file_name, is_extended_key, logical_size, to_physical,
 };
 use crate::protocol::{
-    ErrorCode, ErrorPayload, Frame, FrameReader, HEADER_LEN, MessageType, ReadError,
+    ErrorCode, ErrorPayload, Frame, FrameReader, HEADER_LEN, MessageType, ReadError, Rotate,
     SESSION_STREAM, write_frame,
 };
 use crate::transport::{FileReader, FileWriter, G2H_FORMAT, H2G_FORMAT, PollConfig};
@@ -150,11 +152,15 @@ pub fn run(cfg: DesktopConfig) -> Result<(), String> {
     let mut agent = DesktopAgent {
         width: cfg.width,
         soft_limit: cfg.max_file_size.saturating_sub(LIMIT_RESERVE),
+        request_at: cfg.max_file_size / 2,
+        requested: false,
+        segment: 0,
         writer,
         max_payload_out,
         gdiplus: None,
         shots_dir,
         shot_count: 0,
+        cfg,
     };
     agent.main_loop(&mut frames)
 }
@@ -162,6 +168,12 @@ pub fn run(cfg: DesktopConfig) -> Result<(), String> {
 struct DesktopAgent {
     width: u32,
     soft_limit: u64,
+    /// Length of the guest-to-host file from which the next segment is
+    /// requested, and whether it was.
+    request_at: u64,
+    requested: bool,
+    /// Current transport segment.
+    segment: u64,
     writer: FileWriter,
     max_payload_out: u32,
     gdiplus: Option<Gdiplus>,
@@ -169,6 +181,7 @@ struct DesktopAgent {
     shots_dir: PathBuf,
     /// Screenshots written so far (part of the unique file id).
     shot_count: u64,
+    cfg: DesktopConfig,
 }
 
 enum Reply {
@@ -192,6 +205,19 @@ impl DesktopAgent {
                 MessageType::Heartbeat => {
                     self.send(Frame::new(MessageType::Heartbeat, f.stream_id, f.payload))?
                 }
+                MessageType::Rotate if f.stream_id == SESSION_STREAM => {
+                    if let Err(e) = self.rotate(frames, &f.payload) {
+                        let msg = format!("transport rotation failed, desktop agent stopping: {e}");
+                        log(&msg);
+                        let p = ErrorPayload::new(ErrorCode::RotationFailed, msg.clone());
+                        let _ = write_frame(
+                            &mut self.writer,
+                            &Frame::new(MessageType::Error, SESSION_STREAM, p.encode()),
+                            self.max_payload_out,
+                        );
+                        return Err(msg);
+                    }
+                }
                 MessageType::Shutdown if f.stream_id == SESSION_STREAM => {
                     log("shutdown requested");
                     self.send(Frame::empty(MessageType::Shutdown, SESSION_STREAM))?;
@@ -209,9 +235,53 @@ impl DesktopAgent {
         }
     }
 
-    /// Append a frame, keeping room for a final transport-limit error.
+    /// Switch to the segment announced by the host's `Rotate` frame: close
+    /// the current guest-to-host file with the same frame and continue in
+    /// the files of the new segment.
+    fn rotate(&mut self, frames: &mut FrameReader, payload: &[u8]) -> Result<(), String> {
+        let seg = accept_rotation(frames, self.segment, payload)?;
+        let files = SegmentFiles {
+            tx: &self.cfg.tx_path,
+            rx: &self.cfg.rx_path,
+            poll: self.cfg.poll,
+            capacity: self.cfg.max_file_size,
+            unbuffered: self.cfg.unbuffered_reads,
+            flush_each_write: false,
+        };
+        let (reader, writer) = open_segment(&files, seg)?;
+        // Inside the reserve: always fits.
+        let marker = Frame::new(
+            MessageType::Rotate,
+            SESSION_STREAM,
+            Rotate { segment: seg }.encode(),
+        );
+        write_frame(&mut self.writer, &marker, self.max_payload_out)
+            .map_err(|e| format!("writer stopped: {e}"))?;
+        self.writer = writer;
+        *frames = FrameReader::new(reader, self.cfg.max_payload);
+        self.segment = seg;
+        self.requested = false;
+        log(&format!("switched to transport segment {seg}"));
+        Ok(())
+    }
+
+    /// Append a frame, keeping room for a final transport-limit error. Asks
+    /// the host for the next segment once the file is half full.
     fn send(&mut self, frame: Frame) -> Result<(), String> {
         let len = (HEADER_LEN + frame.payload.len()) as u64;
+        if !self.requested && self.writer.len() + len > self.request_at {
+            self.requested = true;
+            let next = Rotate {
+                segment: self.segment + 1,
+            };
+            log(&format!("asking for transport segment {}", next.segment));
+            write_frame(
+                &mut self.writer,
+                &Frame::new(MessageType::RotateRequest, SESSION_STREAM, next.encode()),
+                self.max_payload_out,
+            )
+            .map_err(|e| format!("writer stopped: {e}"))?;
+        }
         if self.writer.len() + len > self.soft_limit {
             let msg = format!(
                 "guest-to-host transport limit reached ({} bytes), desktop agent stopping",
