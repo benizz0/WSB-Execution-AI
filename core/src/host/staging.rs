@@ -18,7 +18,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
@@ -34,6 +34,9 @@ pub const RESERVED_PREFIX: &str = "~wsb-";
 /// Temporary name of a file being copied, inside its transfer folder.
 const TEMP_NAME: &str = "~wsb-put.tmp";
 const COPY_CHUNK: usize = 1024 * 1024;
+/// How long a `put` waits for another `put` of the same session to finish
+/// its copy.
+const STAGING_LOCK_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// Device names Windows reserves, with or without an extension.
 const RESERVED_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
@@ -194,6 +197,26 @@ fn create_transfer_dir(staging: &Path) -> Result<(String, PathBuf), String> {
     Err("no free transfer folder name".into())
 }
 
+/// Name of the cross-process mutex of one staging folder: FNV-1a of the
+/// lower-case path, so the same folder always gets the same lock.
+fn staging_mutex_name(staging: &Path) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in staging.to_string_lossy().to_lowercase().bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("Local\\wsb-toolkit-staging-{h:016x}")
+}
+
+/// Cross-process lock of one staging folder, held from the free-space
+/// check to the end of the copy: two `put` of a session never spend the
+/// same free space (the disk guard would stop the whole session). `None`
+/// on timeout.
+fn staging_lock(staging: &Path, wait: Duration) -> Result<Option<win::HeldMutex>, String> {
+    win::lock_mutex(&staging_mutex_name(staging), wait)
+        .map_err(|e| format!("cannot lock the staging folder: {e}"))
+}
+
 /// Copy `src` (`expected` bytes) to the new file `dest`, hashing what is
 /// written. Fails if the source does not hold exactly `expected` bytes.
 fn copy_hashed(src: &mut File, dest: &Path, expected: u64) -> Result<[u8; DIGEST_LEN], String> {
@@ -233,7 +256,8 @@ fn copy_hashed(src: &mut File, dest: &Path, expected: u64) -> Result<[u8; DIGEST
 ///
 /// `staging` must be a plain directory (not a link). The file is written
 /// under a temporary name, then renamed inside its transfer folder. On
-/// error, nothing is left in `staging`.
+/// error, nothing is left in `staging`. Copies into the same `staging`
+/// folder are serialized, free-space check included.
 pub fn stage_file(
     staging: &Path,
     source: &Path,
@@ -251,6 +275,8 @@ pub fn stage_file(
         return Err(format!("{}: not a plain folder", staging.display()));
     }
     let (mut src, size) = open_source(source, limits.max_size)?;
+    let _lock = staging_lock(staging, STAGING_LOCK_WAIT)?
+        .ok_or("another put of this session is still copying; try again later")?;
     let free = win::free_space(staging)
         .map_err(|e| format!("cannot read free space of {}: {e}", staging.display()))?;
     if free < size.saturating_add(limits.min_free_space) {
@@ -433,6 +459,41 @@ mod tests {
         // Missing staging folder (session of an older build).
         let e = stage_file(&t.join("nope"), &src, "big", LIMITS).unwrap_err();
         assert!(e.contains("older build"), "{e}");
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn staging_lock_is_exclusive_per_folder() {
+        let t = tmp("lock");
+        let staging = t.join("staging");
+        let held = staging_lock(&staging, Duration::ZERO).unwrap().unwrap();
+        let s2 = staging.clone();
+        let other = std::thread::spawn(move || {
+            staging_lock(&s2, Duration::from_millis(50))
+                .unwrap()
+                .is_some()
+        });
+        assert!(!other.join().unwrap(), "acquired while held");
+        // Another session's staging folder has its own lock.
+        assert!(
+            staging_lock(&t.join("other"), Duration::ZERO)
+                .unwrap()
+                .is_some()
+        );
+        // A put waits while the lock is held, then copies.
+        let src = t.join("src");
+        fs::write(&src, b"x").unwrap();
+        let (s3, src2) = (staging.clone(), src.clone());
+        let put = std::thread::spawn(move || stage_file(&s3, &src2, "x", LIMITS));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!put.is_finished(), "copied while the lock was held");
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        drop(held);
+        assert_eq!(put.join().unwrap().unwrap().size, 1);
+        assert_eq!(
+            staging_mutex_name(Path::new(r"C:\H\S\Staging")),
+            staging_mutex_name(Path::new(r"c:\h\s\staging"))
+        );
         let _ = fs::remove_dir_all(&t);
     }
 
