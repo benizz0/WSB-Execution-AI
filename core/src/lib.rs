@@ -10,6 +10,7 @@
 //! - [`diagnostics`]: shared-folder probes and benchmarks (host and guest
 //!   ends).
 //! - [`args`]: minimal command line parser shared by the executables.
+//! - [`sha256`]: hash of the files the sandbox hands over through `rx\`.
 //!
 //! The guest agent lives in the `wsb-agent` crate, the host command line in
 //! `wsb-toolkit`. Both link this crate statically.
@@ -20,6 +21,7 @@ pub mod args;
 pub mod diagnostics;
 pub mod host;
 pub mod protocol;
+pub mod sha256;
 pub mod transport;
 pub mod win;
 
