@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod desktop;
 pub mod process;
+pub mod staged;
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;

@@ -217,7 +217,8 @@ résultat texte. Les captures d'écran sont renvoyées en contenu image MCP
 | `list_windows` | - | handle, pid, position, titre | `Windows` |
 | `activate_window` | `title` ou `0xHANDLE` | texte | `Activate` |
 | `desktop_reconnect` | - | taille d'écran après reconnexion | `desktop::reconnect` |
-| `put_file` / `get_file` | voir section 6 | - | à construire |
+| `put_file` | `host_path` (dans la liste autorisée par l'utilisateur), `name` | chemin dans la sandbox, taille, SHA-256 | `client::put` (`wsb-toolkit put`) |
+| `get_file` | voir section 6 | - | à construire |
 | `wait` | `seconds` (plafonné) | - | attente côté hôte |
 
 Règles pour les résultats :
@@ -320,7 +321,7 @@ utilisable, **P2** plus tard.
 |---|---|---|---|
 | 1 | Fichiers de transport de taille fixe : une fois pleins, il faut redémarrer la session (256 Mio exec, 1 Gio desktop ; ~700 captures PNG ou ~6000 JPEG) | Rotation de segments : l'hôte annonce une nouvelle paire de fichiers dans un message de contrôle, l'agent bascule après acquittement. Autre option : écrire chaque capture dans son propre fichier sous `rx\`, avec contrôle de taille | P0 |
 | 2 | Saturation du disque : la sandbox peut remplir le volume hôte via `rx\` | Refuser de démarrer sous un seuil d'espace libre configurable (10 Go par défaut) et plafonner les octets reçus par session ; surveiller l'espace libre et arrêter la session sous le seuil ; un VHD de taille fixe ou un volume à quota est documenté comme option. **Implémenté** (#7) : [disk-guard.md](disk-guard.md) | P0 |
-| 3 | Pas de transfert de fichiers : entrées seulement via `--map-ro`, sorties seulement via stdout | `put_file` : l'hôte copie dans un dossier de dépôt en lecture seule propre à la session (`C:\bridge\in\staging`). `get_file` : l'invité copie dans `rx\out\`, l'hôte vérifie le nom, la limite de taille et le type, et refuse les points d'analyse (reparse points), comme le code de nettoyage | P0 |
+| 3 | Pas de transfert de fichiers : entrées seulement via `--map-ro`, sorties seulement via stdout | `put_file` : l'hôte copie dans un dossier de dépôt en lecture seule propre à la session (`C:\bridge\in\staging`). **Implémenté** (#8) sous la forme `wsb-toolkit put FICHIER_HÔTE [NOM]` : l'hôte écrit le fichier dans un nouveau sous-dossier de transfert sous un nom temporaire, le renomme dans ce sous-dossier, puis lance `wsb-agent check-staged` dans la sandbox, qui ouvre une seule fois le nom annoncé et vérifie sa taille et son SHA-256 ; le nom est un simple nom de fichier (sans séparateur ni nom de périphérique, 128 caractères au plus), la taille est plafonnée par `--max-size` (1 Gio par défaut) et la copie doit laisser le minimum d'espace libre du garde-fou disque. `get_file` : l'invité copie dans `rx\out\`, l'hôte vérifie le nom, la limite de taille et le type, et refuse les points d'analyse (reparse points), comme le code de nettoyage | P0 |
 | 4 | L'agent bureau n'est pas relancé s'il meurt ; le relancer sur les anciens fichiers rejouerait les anciennes requêtes | Créer une nouvelle paire de fichiers desktop (nouveaux identifiants, nouveau Hello) et lancer un nouvel agent avec `wsb exec --run-as ExistingLogin` | P1 |
 | 5 | La résolution peut changer après une reconnexion | Le serveur invalide la taille de la dernière capture et exige une nouvelle capture avant d'accepter des coordonnées | P1 |
 | 6 | Démarrage ~13,5 s avec l'agent bureau | Démarrage à chaud optionnel : lancer la sandbox au démarrage du serveur, ou au début de la skill, avant le premier appel d'outil | P2 |

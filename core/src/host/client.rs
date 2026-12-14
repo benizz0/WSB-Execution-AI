@@ -1,5 +1,5 @@
 //! Host side: session state, channel to the agent and the CLI commands
-//! (`start`, `status`, `exec`, `stop`).
+//! (`start`, `status`, `exec`, `put`, `stop`).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
@@ -17,9 +17,10 @@ use windows_sys::Win32::System::Threading::{
 
 use super::guard::{self, GuardLimits};
 use super::sandbox::{
-    self, GUEST_AGENT_EXE, GUEST_RX_DIR, GUEST_TX_DIR, ReadOnlyMap, RxWriter, SandboxOptions,
-    SessionLayout,
+    self, GUEST_AGENT_EXE, GUEST_RX_DIR, GUEST_STAGING_DIR, GUEST_TX_DIR, ReadOnlyMap, RxWriter,
+    SandboxOptions, SessionLayout,
 };
+use super::staging::{self, PutLimits, Staged};
 use crate::protocol::{
     DEFAULT_MAX_PAYLOAD, ErrorCode, ErrorPayload, ExecRequest, ExitReason, ExitStatus, Frame,
     FrameReader, Hello, MAX_SUPPORTED_VERSION, MIN_SUPPORTED_VERSION, MessageType, ReadError,
@@ -1520,9 +1521,134 @@ pub fn exec(opts: ExecCliOptions) -> i32 {
     }
 }
 
+/// `put` command options.
+#[derive(Debug, Clone)]
+pub struct PutOptions {
+    /// Host file, chosen by the host caller.
+    pub source: PathBuf,
+    /// Name in the staging folder; the source file name by default.
+    pub name: Option<String>,
+    /// Largest accepted source file.
+    pub max_size: u64,
+}
+
+/// Most output kept from `check-staged` (one short line expected).
+const CHECK_OUTPUT_LIMIT: usize = 4096;
+
+/// Time allowed to the guest check: a minute plus 20 MiB/s of hashing.
+fn check_timeout_ms(size: u64) -> u32 {
+    let secs = 60 + size / (20 * 1024 * 1024);
+    u32::try_from(secs.saturating_mul(1000)).unwrap_or(u32::MAX)
+}
+
+/// Announce a staged file to the agent: run `wsb-agent check-staged` in the
+/// sandbox, which opens the file once, by its announced name, and checks
+/// its size and hash. Succeeds only on exit code 0 with the expected line.
+fn check_staged(st: &SessionState, staged: &Staged, reader_path: &str) -> Result<(), String> {
+    let program = if st.mode.is_sandbox() {
+        GUEST_AGENT_EXE.to_string()
+    } else {
+        st.layout().agent_exe().to_string_lossy().into_owned()
+    };
+    let sha = crate::sha256::to_hex(&staged.sha256);
+    let request = ExecRequest {
+        mode: crate::protocol::ExecMode::Direct,
+        timeout_ms: check_timeout_ms(staged.size),
+        cwd: None,
+        args: vec![
+            program,
+            "check-staged".into(),
+            "--path".into(),
+            reader_path.to_string(),
+            "--size".into(),
+            staged.size.to_string(),
+            "--sha256".into(),
+            sha.clone(),
+        ],
+    };
+    let mut ch = HostChannel::open(st.clone(), PollConfig::default())?;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut on_output = |t: MessageType, data: &[u8]| {
+        let buf = if t == MessageType::Stdout {
+            &mut out
+        } else {
+            &mut err
+        };
+        let room = CHECK_OUTPUT_LIMIT.saturating_sub(buf.len());
+        buf.extend_from_slice(&data[..data.len().min(room)]);
+    };
+    let status = run_stream(
+        &mut ch,
+        StreamOptions {
+            request,
+            stdin: None,
+            cancel: Some(win::ctrl_c_flag()),
+        },
+        &mut on_output,
+    )
+    .map_err(|e| format!("check in the sandbox: {e}"))?;
+    let expected = format!("ok {} {sha}", staged.size);
+    if status.reason == ExitReason::Exited
+        && status.code == 0
+        && String::from_utf8_lossy(&out).trim_end() == expected
+    {
+        return Ok(());
+    }
+    // Sandbox output: shown neutralized, never interpreted.
+    let why = String::from_utf8_lossy(if err.is_empty() { &out } else { &err }).into_owned();
+    Err(format!(
+        "the sandbox could not verify the staged file ({:?}, code {}): {}",
+        status.reason,
+        status.code,
+        sanitize_line(why.trim())
+    ))
+}
+
+/// `put` command: copy a host file into the staging folder of the session
+/// and have the sandbox verify it. Prints the path to use in the sandbox,
+/// the size and the SHA-256.
+pub fn put(opts: PutOptions) -> Result<(), String> {
+    let st = load_session()?;
+    let name = match opts.name {
+        Some(n) => n,
+        None => staging::default_name(&opts.source)?,
+    };
+    let limits = PutLimits {
+        max_size: opts.max_size,
+        min_free_space: st
+            .guard
+            .map(|g| g.limits.min_free_space)
+            .unwrap_or_else(|| GuardLimits::default().min_free_space),
+    };
+    let layout = st.layout();
+    let staged = staging::stage_file(&layout.staging_dir(), &opts.source, &name, limits)?;
+    // The local test agent runs on the host: it reads the host path.
+    let reader_path = if st.mode.is_sandbox() {
+        staged.path_under(GUEST_STAGING_DIR)
+    } else {
+        staged.host_path.to_string_lossy().into_owned()
+    };
+    win::install_ctrl_c_handler();
+    if let Err(e) = check_staged(&st, &staged, &reader_path) {
+        staging::discard(&layout.staging_dir().join(&staged.transfer));
+        return Err(e);
+    }
+    println!("path: {reader_path}");
+    println!("size: {}", staged.size);
+    println!("sha256: {}", crate::sha256::to_hex(&staged.sha256));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_timeout_grows_with_size() {
+        assert_eq!(check_timeout_ms(0), 60_000);
+        assert_eq!(check_timeout_ms(1024 * 1024 * 1024), 111_000);
+        assert_eq!(check_timeout_ms(u64::MAX), u32::MAX);
+    }
 
     #[test]
     fn sanitizes_escape_sequences() {

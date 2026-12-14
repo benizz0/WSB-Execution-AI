@@ -203,7 +203,8 @@ Screenshots are returned as MCP image content (base64 with a MIME type).
 | `list_windows` | - | handle, pid, position, title | `Windows` |
 | `activate_window` | `title` or `0xHANDLE` | text | `Activate` |
 | `desktop_reconnect` | - | screen size after reconnect | `desktop::reconnect` |
-| `put_file` / `get_file` | see section 6 | - | to be built |
+| `put_file` | `host_path` (from the user's allowlist), `name` | path in the sandbox, size, SHA-256 | `client::put` (`wsb-toolkit put`) |
+| `get_file` | see section 6 | - | to be built |
 | `wait` | `seconds` (capped) | - | host-side sleep |
 
 Rules for results:
@@ -292,7 +293,7 @@ Each item is a known limit of the POC, with a proposed fix. Priority:
 |---|---|---|---|
 | 1 | Fixed-size transport files: when full, the session must be restarted (256 MiB exec, 1 GiB desktop; ~700 PNG or ~6000 JPEG screenshots) | Write each screenshot to its own file in `rx\shots\`: the agent writes it under a temporary name, renames it, then sends only its name, size and SHA-256; the host opens only that name (no link, no reparse point, size bound, hash and image signature checked) and deletes it through the same handle. **Implemented for screenshots** (#5): the desktop transport now only carries requests and short results. The exec transport stays fixed-size (256 MiB of output per session); segment rotation remains the option if that becomes a limit | P0 |
 | 2 | Disk saturation: the sandbox can fill the host volume through `rx\` | Refuse to start below a configurable free-space threshold (default 10 GB) and cap the bytes received per session; monitor free space and stop the session below the threshold; a fixed-size VHD or quota-limited volume is documented as an option. **Implemented** (#7): [disk-guard.md](disk-guard.md) | P0 |
-| 3 | No file transfer: inputs only through `--map-ro`, outputs only through stdout | `put_file`: host copies into a per-session read-only staging folder (`C:\bridge\in\staging`). `get_file`: guest copies into `rx\out\` and the host checks name, size limit and type, and refuses reparse points, as in the cleanup code | P0 |
+| 3 | No file transfer: inputs only through `--map-ro`, outputs only through stdout | `put_file`: host copies into a per-session read-only staging folder (`C:\bridge\in\staging`). **Implemented** (#8) as `wsb-toolkit put HOST_FILE [NAME]`: the host writes the file in a new transfer sub-folder under a temporary name, renames it there, then runs `wsb-agent check-staged` in the sandbox, which opens the announced name once and checks its size and SHA-256; the name is one plain file name (no separator, no device name, 128 characters at most), the size is capped by `--max-size` (1 GiB by default) and the copy must leave the disk guard's free-space minimum. `get_file`: guest copies into `rx\out\` and the host checks name, size limit and type, and refuses reparse points, as in the cleanup code | P0 |
 | 4 | The desktop agent is not restarted if it dies; restarting it on the old files would replay old requests | Start a new desktop file pair (new ids, new Hello) and launch a fresh agent with `wsb exec --run-as ExistingLogin` | P1 |
 | 5 | Resolution may change after a reconnection | The server invalidates the last screenshot size and requires a new screenshot before coordinates are accepted | P1 |
 | 6 | Start-up ~13.5 s with the desktop agent | Optional warm start: start the sandbox when the server starts, or when the skill begins, before the first tool call | P2 |

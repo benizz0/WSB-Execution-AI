@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use wsb_core::args::{Args, check_payload, list};
 use wsb_core::diagnostics::{benchmark, fsprobe};
+use wsb_core::host::client::PutOptions;
 use wsb_core::host::client::{self, ExecCliOptions, SessionMode, StartOptions};
-use wsb_core::host::{desktop, guard};
+use wsb_core::host::{desktop, guard, staging};
 use wsb_core::protocol::desktop::{DesktopRequest, ImageFormat, MouseButton, parse_key_combo};
 use wsb_core::protocol::{ExecMode, ExecRequest};
 use wsb_core::transport::PollConfig;
@@ -44,6 +45,12 @@ HOST COMMANDS
       --cwd DIR                       working directory inside the sandbox
       --stdin                         forward this process's stdin to the remote process
       --raw-output                    never neutralize control characters on a terminal
+  wsb-toolkit put [options] HOST_FILE [NAME]
+                                      copy a host file into the session staging folder, read-only
+                                      in the sandbox as C:\bridge\in\staging\<transfer>\NAME,
+                                      and check it there; prints that path, the size and SHA-256.
+                                      NAME (default: the file name) is one plain file name
+      --max-size BYTES                refuse a larger file (default 1073741824)
   wsb-toolkit benchmark [options]      measure the transport through the running session
       --intervals 1,5,10,25,50,100    polling intervals (ms)
       --sizes 1,64,256,1024,4096,65536,1048576
@@ -83,6 +90,7 @@ pub fn run(argv: Vec<String>) -> i32 {
         "start" => cmd_start(&mut a),
         "status" => client::status().map(|ok| if ok { 0 } else { 1 }),
         "exec" => cmd_exec(&mut a),
+        "put" => cmd_put(&mut a),
         "stop" => client::stop().map(|_| 0),
         "benchmark" => cmd_benchmark(&mut a),
         "desktop" => cmd_desktop(&mut a),
@@ -237,6 +245,31 @@ fn cmd_exec(a: &mut Args) -> Result<i32, String> {
         forward_stdin,
         raw_output,
     }))
+}
+
+fn cmd_put(a: &mut Args) -> Result<i32, String> {
+    let mut max_size = staging::DEFAULT_MAX_PUT_SIZE;
+    let mut pos = Vec::new();
+    while let Some(f) = a.next() {
+        match f.as_str() {
+            "--max-size" => max_size = a.num(&f)?,
+            "--" => pos.extend(a.rest()),
+            o if o.starts_with("--") => return Err(format!("put: unknown option {o}")),
+            _ => pos.push(f),
+        }
+    }
+    let mut pos = pos.into_iter();
+    let source = PathBuf::from(pos.next().ok_or("put: missing HOST_FILE")?);
+    let name = pos.next();
+    if pos.next().is_some() {
+        return Err("put: too many arguments (HOST_FILE [NAME])".into());
+    }
+    client::put(PutOptions {
+        source,
+        name,
+        max_size,
+    })
+    .map(|_| 0)
 }
 
 fn cmd_benchmark(a: &mut Args) -> Result<i32, String> {
