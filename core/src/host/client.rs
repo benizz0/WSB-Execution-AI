@@ -584,10 +584,9 @@ impl HostChannel {
         let files = channel_files(&state, kind)?;
         let lock = Arc::new(open_lock(&files)?);
         let mut g = LockGuard::new(&lock)?;
-        // Our requests go to the current segment, so do the answers: older
-        // segments hold nothing for this process.
+        // Our requests go to the current segment, so do the answers.
         let segment = g.read_u64(LOCK_SEGMENT)?;
-        let (tx_id, rx_id) = segment_ids(&mut g, &files, segment)?;
+        let (tx_id, _) = segment_ids(&mut g, &files, segment)?;
         let writer = FileWriter::open(
             &segment_path(&files.tx, segment),
             H2G_FORMAT,
@@ -597,19 +596,34 @@ impl HostChannel {
             Some(tx_id),
         )
         .map_err(|e| format!("open host-to-guest file: {e}"))?;
-        let mut reader = FileReader::open(
-            &segment_path(&files.rx, segment),
-            G2H_FORMAT,
-            poll,
-            files.max_file_size,
-            false,
-            Some(rx_id),
-        )
-        .map_err(|e| format!("open guest-to-host file: {e}"))?;
-        if g.read_u64(LOCK_CHECKPOINT_SEGMENT)? == segment {
+        // Read from the checkpoint even when it is in an older segment
+        // whose files still exist: reading on from there follows the
+        // agent's Rotate frames, and following one is what deletes the
+        // segments the agent has left. A client that got all its answers
+        // before the agent's Rotate frame stops without following it.
+        let checkpoint = g.read_u64(LOCK_CHECKPOINT_SEGMENT)?;
+        let older = checkpoint < segment && checkpoint >= g.read_u64(LOCK_RETIRED)?;
+        let open_rx = |g: &mut LockGuard<'_>, seg: u64| -> Result<FileReader, String> {
+            let (_, rx_id) = segment_ids(g, &files, seg)?;
+            FileReader::open(
+                &segment_path(&files.rx, seg),
+                G2H_FORMAT,
+                poll,
+                files.max_file_size,
+                false,
+                Some(rx_id),
+            )
+            .map_err(|e| format!("open guest-to-host file: {e}"))
+        };
+        let (read_segment, mut reader) =
+            match older.then(|| open_rx(&mut g, checkpoint).ok()).flatten() {
+                Some(r) => (checkpoint, r),
+                None => (segment, open_rx(&mut g, segment)?),
+            };
+        if checkpoint == read_segment {
             reader.set_offset(g.read_u64(LOCK_CHECKPOINT)?);
         }
-        let slot = claim_reader_slot(&mut g, segment)?;
+        let slot = claim_reader_slot(&mut g, read_segment)?;
         drop(g);
         if slot.is_none() {
             eprintln!(
@@ -618,7 +632,7 @@ impl HostChannel {
         }
         let frames = SegmentFrames {
             frames: FrameReader::new(reader, state.max_payload),
-            segment,
+            segment: read_segment,
             files: files.clone(),
             lock: lock.clone(),
             poll,
@@ -2122,6 +2136,62 @@ mod tests {
             desktop: None,
             guard: None,
         }
+    }
+
+    #[test]
+    fn new_client_follows_a_rotation_others_left_unread() {
+        let root = std::env::temp_dir().join(format!("wsbb-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut st = state(&root, 1);
+        let l = st.layout();
+        fs::create_dir_all(l.tx_dir()).unwrap();
+        fs::create_dir_all(l.rx_dir()).unwrap();
+        let cap = st.max_file_size;
+        st.tx_id = crate::transport::create_transport_file(&l.tx_file(), H2G_FORMAT, cap).unwrap();
+        st.rx_id = crate::transport::create_transport_file(&l.rx_file(), G2H_FORMAT, cap).unwrap();
+        fs::write(l.lock_file(), [0u8; 16]).unwrap();
+        let agent_write = |path: &Path, f: &Frame| {
+            let mut w = FileWriter::open(path, G2H_FORMAT, cap, false, false, None).unwrap();
+            write_frame(&mut w, f, 1024).unwrap();
+        };
+        let out = |sid: u32| Frame::new(MessageType::Stdout, sid, vec![b'x'; 10]);
+
+        // A client reads its last frame, then the host starts segment 1.
+        let mut a = HostChannel::open(st.clone(), PollConfig::default()).unwrap();
+        agent_write(&l.rx_file(), &out(5));
+        let deadline = Some(Instant::now() + Duration::from_secs(5));
+        assert_eq!(a.frames.read_frame(deadline, None).unwrap(), out(5));
+        a.save_checkpoint();
+        drop(a);
+        let files = channel_files(&st, ChannelKind::Exec).unwrap();
+        let lock = open_lock(&files).unwrap();
+        assert_eq!(
+            rotate_locked(&mut LockGuard::new(&lock).unwrap(), &files, 1024).unwrap(),
+            1
+        );
+        // The agent leaves segment 0 after that client is gone.
+        let rot = Frame::new(
+            MessageType::Rotate,
+            SESSION_STREAM,
+            Rotate { segment: 1 }.encode(),
+        );
+        agent_write(&l.rx_file(), &rot);
+        agent_write(&segment_path(&l.rx_file(), 1), &out(6));
+
+        // The next client starts at the checkpoint, follows the rotation
+        // and deletes segment 0.
+        let mut b = HostChannel::open(st.clone(), PollConfig::default()).unwrap();
+        assert_eq!(b.frames.segment(), 0);
+        assert_eq!(b.frames.read_frame(deadline, None).unwrap(), out(6));
+        assert_eq!(b.frames.segment(), 1);
+        assert!(!l.tx_file().exists() && !l.rx_file().exists());
+        drop(b);
+        // Later clients open segment 1 directly.
+        let c = HostChannel::open(st.clone(), PollConfig::default()).unwrap();
+        assert_eq!(c.frames.segment(), 1);
+        drop(c);
+        drop(lock);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
