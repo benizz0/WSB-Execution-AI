@@ -110,7 +110,11 @@ struct Agent {
     /// pumps of a process send straight to that queue, so a process
     /// started earlier could get its output into the guest-to-host file
     /// of the previous segment, which a client that opened the new one
-    /// never reads.
+    /// never reads. Not bounded: `Rotate` frames are still read and handled
+    /// at once (the writer may need the next segment to take the notice),
+    /// so the agent never stops reading; these frames come from the host,
+    /// which writes the host-to-guest files, and only for as long as the
+    /// writer queue stays full.
     deferred: VecDeque<Frame>,
     processes: HashMap<u32, RunningProcess>,
     writer_failed: Arc<AtomicBool>,
@@ -623,16 +627,6 @@ impl Agent {
         loop {
             if self.dispatch_deferred() {
                 return Ok(true);
-            }
-            if self.deferred.len() >= MAX_BACKLOG {
-                // Too many kept frames: stop reading until the writer takes
-                // the notice.
-                thread::sleep(Duration::from_millis(5));
-                self.housekeeping();
-                if self.writer_failed.load(Ordering::SeqCst) {
-                    return Err("guest-to-host writer failed".into());
-                }
-                continue;
             }
             let wait = if self.deferred.is_empty() { 250 } else { 5 };
             let deadline = Instant::now() + Duration::from_millis(wait);
