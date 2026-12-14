@@ -53,12 +53,14 @@ Show 'client crash' ($log -match 'client lost') "detected $([math]::Round($sw.El
 Show 'session usable after client crash' ($LASTEXITCODE -eq 3) "exit=$LASTEXITCODE"
 & $Exe stop *> $null
 
-# 3. Transport limit: 64 KiB files; a large output must end with exit 125 and
-#    a clear message, never more data than the limit.
+# 3. Transport files full: 64 KiB files; a large output goes on in new
+#    transport segments (issue #6) and arrives whole. (The limit is now only
+#    reported when no segment comes within 15 s: unit-tested in the agent.)
 $null = Start-Session @('--max-file-size', '65536')
 $out = & $Exe exec --shell powershell "[Console]::Out.Write('y' * 300000)" 2> "$env:TEMP\wsbb-rob-err.txt"
 $code = $LASTEXITCODE
 $err = (Get-Content "$env:TEMP\wsbb-rob-err.txt" -Raw)
-Show 'transport limit' ($code -eq 125) "exit=$code, stdout=$((-join $out).Length) chars; $($err.Trim())"
+$text = -join $out
+Show 'output past the transport file size' ($code -eq 0 -and $text.Length -eq 300000 -and $text.Replace('y', '').Length -eq 0) "exit=$code, stdout=$($text.Length) chars; $("$err".Trim())"
 $t = Measure-Command { & $Exe stop 2>&1 | Out-Null }
-Show 'stop after transport limit' ($LASTEXITCODE -eq 0) "exit=$LASTEXITCODE in $([math]::Round($t.TotalSeconds,1)) s"
+Show 'stop after transport rotations' ($LASTEXITCODE -eq 0) "exit=$LASTEXITCODE in $([math]::Round($t.TotalSeconds,1)) s"
