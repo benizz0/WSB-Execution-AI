@@ -1,0 +1,89 @@
+# acceptance.ps1 reference output
+# date: 2026-12-14
+# commit: 373bf72
+# build: wsb-toolkit 0.2.0 (build 0.2.0-aad066fa24cacb5d)
+# host: Windows 11 Pro 26H2, build 26300.10251
+# shell: Windows PowerShell 5.1.26100.10248
+# duration: 46.9 s, script exit code: 0
+# counted lines: PASS 15, FAIL 0
+
+=== [PASS] start (exit=0, expected=0, 6.15 s)
+    wsb-bridge: sandbox dcd8e1c5-e313-490a-90da-5ed6f5cce531 started in 4.7s
+    session: %USERPROFILE%\.wsb-bridge\sessions\s-1797278461-17676-35ac0d84
+    sandbox id: dcd8e1c5-e313-490a-90da-5ed6f5cce531
+    agent: pid 3576 protocol v1 computer=0E91C226-31D4-4;user=0E91C226-31D4-4$;domain=WORKGROUP;agent_version=0.2.0;build=0.2.0-aad066fa24cacb5d
+    network: disabled
+    disk guard: pid 4700, min free space 10.0 GiB, session cap 4.0 GiB
+    status: ready
+=== [PASS] status (exit=0, expected=0, 0.68 s)
+    session: %USERPROFILE%\.wsb-bridge\sessions\s-1797278461-17676-35ac0d84
+    mode: wsb
+    sandbox: dcd8e1c5-e313-490a-90da-5ed6f5cce531 (running)
+    agent: pid 3576 computer=0E91C226-31D4-4;user=0E91C226-31D4-4$;domain=WORKGROUP;agent_version=0.2.0;build=0.2.0-aad066fa24cacb5d
+    network: disabled
+    transport: segment 0, host->guest 49 B, guest->host 140 B (limit 268435456 B each)
+    disk guard: pid 4700 (running), free space 53.9 GiB (min 10.0 GiB), session 197 B of 4.0 GiB
+    heartbeat: ok (rtt 33.16 ms)
+=== [PASS] whoami (exit=0, expected=0, 0.25 s)
+    autorite nt\système
+=== [PASS] hostname (exit=0, expected=0, 0.19 s)
+    0e91c226-31d4-4b82-9a4c-fc4fb3c5daef
+=== [PASS] dir C:\ (exit=0, expected=0, 0.35 s)
+     Le volume dans le lecteur C n'a pas de nom.
+     Le numéro de série du volume est 90D4-784F
+    
+     Répertoire de C:\Windows\System32
+    
+    12/12/2026  02:15    <DIR>          .
+    11/12/2026  17:17    <DIR>          ..
+    10/12/2026  21:54    <DIR>          0409
+    15/06/2026  21:13            26 072 0ae3b998-9a38-4b72-a4c4-06849441518d_Servicing-Stack.dll
+    09/12/2026  20:18            36 248 3bc29097-7317-41d3-93b9-38a48f99d48a_mssrch.dll
+    15/06/2026  21:13            26 064 4545ffe2-0dc4-4df4-9d02-299ef204635e_hvsocket.dll
+    15/06/2026  21:13            26 088 69fe178f-26e7-43a9-aa7d-2b616b672dde_eventlogservice.dll
+    09/12/2026  20:17            36 168 6bea57fb-8dfb-4177-9ae8-42e8b3529933_RuntimeDeviceInstall.dll
+    01/04/2024  08:22             3 176 @AdvancedKeySettingsNotification.png
+    15/07/2026  15:50               232 @AppHelpToast.png
+=== [PASS] stdout/stderr (exit=0, expected=0, 0.12 s)
+    err 
+    out
+=== [PASS] exit 42 (exit=42, expected=42, 0.12 s)
+=== [PASS] powershell exit 7 (exit=7, expected=7, 5.96 s)
+=== [PASS] direct (exit=0, expected=0, 0.14 s)
+    direct
+=== [PASS] spawn failure (exit=127, expected=127, 0.06 s)
+    wsb-bridge: remote error: SpawnFailed: cannot start process: program not found
+    wsb-bridge: remote process could not be started
+=== [PASS] timeout 2 (exit=124, expected=124, 2.1 s)
+    
+    Envoi d'une requête 'Ping'  127.0.0.1 avec 32 octets de données :
+    Réponse de 127.0.0.1 : octets=32 temps<1ms TTL=128
+    Réponse de 127.0.0.1 : octets=32 temps<1ms TTL=128
+    wsb-bridge: remote process killed: timeout expired
+=== streaming (timestamps on arrival)
+    t=4.49s  1
+    t=7.4s  2
+    t=8.4s  3
+    t=9.41s  4
+    t=10.41s  5
+    t=11.43s  6
+    t=12.43s  7
+    t=13.44s  8
+    t=14.46s  9
+    t=15.46s  10
+    exit=0
+=== [PASS] network disabled (adapters with IPv4 except loopback) (exit=0, expected=0, 10.89 s)
+    0
+=== [PASS] network disabled (ping 1.1.1.1, expected failure) (exit=1, expected=1, 0.14 s)
+    
+    Envoi d'une requête 'Ping'  1.1.1.1 avec 32 octets de données :
+    PING : échec de la transmission. Défaillance générale. 
+    
+    Statistiques Ping pour 1.1.1.1:
+        Paquets : envoyés = 1, reçus = 0, perdus = 1 (perte 100%),
+=== [PASS] stop (exit=0, expected=0, 1.45 s)
+    wsb-bridge: agent shutdown acknowledged
+    wsb-bridge: sandbox dcd8e1c5-e313-490a-90da-5ed6f5cce531 stopped
+    session stopped and cleaned up
+=== [PASS] status after stop (exit=1, expected=1, 0.02 s)
+    wsb-toolkit: no active session; run `wsb-toolkit start`
