@@ -22,6 +22,8 @@ param(
     [string]$Csv = (Join-Path ([IO.Path]::GetTempPath()) ("wsb-long-session-{0:yyyyMMdd-HHmmss}.csv" -f (Get-Date)))
 )
 $ErrorActionPreference = 'Continue'
+# Numbers in the output do not depend on the host language.
+[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 $Exe = (Resolve-Path $Exe).Path
 & $Exe status *> $null
 if ($LASTEXITCODE -eq 0) { throw 'a session is already active; stop it first' }

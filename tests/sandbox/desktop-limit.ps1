@@ -13,17 +13,21 @@
 # 3. The bytes each desktop request writes in both directions are measured,
 #    and from them the number of requests before the transport moves to its
 #    next segment (#6).
-# 4. Small requests are sent until the desktop transport moves to segment 1
-#    or -MaxMinutes pass; if it moved, the desktop must still answer.
+# 4. `desktop info` requests are sent by -Workers clients at once until the
+#    desktop transport moves to segment 1 or -MaxMinutes pass; if it moved,
+#    the desktop must still answer.
 # Prints one "=== [PASS|FAIL|INFO|SKIP]" line per check or measurement.
 # Written for Windows PowerShell 5.1.
 param(
     [string]$Exe = "$PSScriptRoot\..\..\target\release\wsb-toolkit.exe",
     [string]$PocExe = "$PSScriptRoot\..\..\poc\target\release\wsb-bridge.exe",
     [double]$MaxMinutes = 15,
+    [int]$Workers = 6,
     [int]$MaxShots = 200
 )
 $ErrorActionPreference = 'Continue'
+# Numbers in the output do not depend on the host language.
+[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 $Exe = (Resolve-Path $Exe).Path
 & $Exe status *> $null
 if ($LASTEXITCODE -eq 0) { throw 'a session is already active; stop it first' }
@@ -146,21 +150,42 @@ try {
     }
     Remove-Item (Join-Path $work 'm.jpg') -ErrorAction SilentlyContinue
 
-    # 4. Requests until the desktop transport moves to segment 1.
+    # 4. Requests until the desktop transport moves to segment 1. `desktop
+    #    info` writes the most bytes per request (measured above); several
+    #    clients at once, since one call is mostly process start-up.
     $before = @(DesktopSwitches $root).Count
     $deadline = (Get-Date).AddMinutes($MaxMinutes)
-    $n = 0; $bad = 0; $lastErr = ''
+    $flag = Join-Path $work 'stop.flag'
+    $loop = {
+        param($Bin, $Flag, $Until)
+        $n = 0; $bad = 0; $err = ''
+        while ((Get-Date) -lt $Until -and -not (Test-Path $Flag)) {
+            $out = & $Bin desktop info 2>&1 | ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) { $bad++; $err = ($out -join ' ').Trim() }
+            $n++
+        }
+        [pscustomobject]@{ N = $n; Bad = $bad; Err = $err }
+    }
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    while ((Get-Date) -lt $deadline -and @(DesktopSwitches $root).Count -le $before) {
-        $r = Run $Exe @('desktop', 'windows')
-        if ($r.Code -ne 0) { $bad++; $lastErr = ($r.Out -join ' ').Trim() }
-        $n++
+    $jobs = foreach ($i in 1..$Workers) {
+        $ps = [powershell]::Create().AddScript($loop).AddArgument($Exe).AddArgument($flag).AddArgument($deadline)
+        [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
+    }
+    while ((Get-Date) -lt $deadline -and @(DesktopSwitches $root).Count -le $before) { Start-Sleep 2 }
+    New-Item -ItemType File $flag | Out-Null
+    $n = 0; $bad = 0; $lastErr = ''
+    foreach ($j in $jobs) {
+        foreach ($x in $j.PS.EndInvoke($j.Handle)) {
+            $n += $x.N; $bad += $x.Bad
+            if ($x.Err) { $lastErr = $x.Err }
+        }
+        $j.PS.Dispose()
     }
     $switches = @(DesktopSwitches $root)
     $moved = $switches.Count -gt $before
     Check 'no desktop request failed while filling the transport' ($bad -eq 0) "$bad of $n failed $lastErr"
     if ($moved) {
-        Info ("desktop transport moved to segment {0} after {1:N0} more requests in {2:N0} s" -f ($switches | Measure-Object -Maximum).Maximum, $n, $sw.Elapsed.TotalSeconds)
+        Info ("desktop transport moved to segment {0} after {1:N0} more requests from {2} clients in {3:N0} s" -f ($switches | Measure-Object -Maximum).Maximum, $n, $Workers, $sw.Elapsed.TotalSeconds)
         $f = Join-Path $work 'after.png'
         $r = Run $Exe @('desktop', 'screenshot', '-o', $f)
         Check 'screenshot after the desktop rotation' ($r.Code -eq 0 -and (Test-Path $f)) "exit=$($r.Code)"
@@ -171,7 +196,7 @@ try {
         $files = @(Get-ChildItem (Join-Path $root 'tx'), (Join-Path $root 'rx') -Filter 'desktop*.bin' | ForEach-Object { $_.Name })
         Info ("desktop transport files left: {0}" -f ($files -join ', '))
     } else {
-        Info ("desktop transport still in segment 0 after {0:N0} requests in {1:N0} s (-MaxMinutes {2}); see the projection above" -f $n, $sw.Elapsed.TotalSeconds, $MaxMinutes)
+        Info ("desktop transport still in segment 0 after {0:N0} requests from {1} clients in {2:N0} s (-MaxMinutes {3}); see the projection above" -f $n, $Workers, $sw.Elapsed.TotalSeconds, $MaxMinutes)
     }
 } finally {
     Stop-Desktop $Exe
