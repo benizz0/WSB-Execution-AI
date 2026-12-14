@@ -125,9 +125,10 @@ pub fn free_space(path: &Path) -> io::Result<u64> {
 /// Sizes of the data streams of a file or directory: the unnamed stream
 /// and every alternate data stream (`name:stream`), which the plain file
 /// size does not include. Returns `(total bytes, stream count)`; stops after
-/// `max_streams` streams (the count then exceeds the bound).
+/// `max_streams` streams (the count then exceeds the bound). A failure in
+/// the middle of the listing is returned as an error, never as a partial
+/// count.
 pub fn stream_sizes(path: &Path, max_streams: u32) -> io::Result<(u64, u32)> {
-    const ERROR_HANDLE_EOF: i32 = 38;
     let w = wide(path.as_os_str());
     let mut data: WIN32_FIND_STREAM_DATA = unsafe { std::mem::zeroed() };
     let h = unsafe {
@@ -141,26 +142,41 @@ pub fn stream_sizes(path: &Path, max_streams: u32) -> io::Result<(u64, u32)> {
     if h == INVALID_HANDLE_VALUE {
         let e = last_error();
         // No stream at all (a directory without alternate streams).
-        if e.raw_os_error() == Some(ERROR_HANDLE_EOF) {
+        if stream_listing_ended(&e) {
             return Ok((0, 0));
         }
         return Err(e);
     }
     let (mut total, mut count) = (0u64, 0u32);
-    loop {
+    let end = loop {
         total = total.saturating_add(data.StreamSize.max(0) as u64);
         count += 1;
         if count > max_streams {
-            break;
+            break Ok(());
         }
         if unsafe { FindNextStreamW(h, (&mut data as *mut WIN32_FIND_STREAM_DATA).cast()) } == 0 {
-            break;
+            // Read the error before `FindClose`, which may overwrite it.
+            let e = last_error();
+            break if stream_listing_ended(&e) {
+                Ok(())
+            } else {
+                Err(e)
+            };
         }
-    }
+    };
     unsafe {
         FindClose(h);
     }
+    end?;
     Ok((total, count))
+}
+
+/// Whether a failed `FindFirstStreamW` / `FindNextStreamW` means the
+/// listing is complete (`ERROR_HANDLE_EOF`). Any other error (I/O error,
+/// access change) leaves streams unseen and must fail the measure.
+fn stream_listing_ended(e: &io::Error) -> bool {
+    const ERROR_HANDLE_EOF: i32 = 38;
+    e.raw_os_error() == Some(ERROR_HANDLE_EOF)
 }
 
 /// Mark a file as sparse (unwritten ranges consume no disk space).
