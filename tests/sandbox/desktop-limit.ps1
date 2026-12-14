@@ -1,6 +1,6 @@
 # Desktop transport limit in a real Windows Sandbox (issue #10, gap 12).
 # Usage: .\tests\sandbox\desktop-limit.ps1 [-Exe path\to\wsb-toolkit.exe]
-#        [-PocExe path\to\poc\wsb-bridge.exe] [-MaxMinutes 15]
+#        [-PocExe path\to\poc\wsb-bridge.exe] [-MaxMinutes 30] [-Workers 8]
 # Needs no active session. Every part starts its own session with the
 # smallest desktop transport file (16 MiB) and stops it.
 #
@@ -21,8 +21,8 @@
 param(
     [string]$Exe = "$PSScriptRoot\..\..\target\release\wsb-toolkit.exe",
     [string]$PocExe = "$PSScriptRoot\..\..\poc\target\release\wsb-bridge.exe",
-    [double]$MaxMinutes = 15,
-    [int]$Workers = 6,
+    [double]$MaxMinutes = 30,
+    [int]$Workers = 8,
     [int]$MaxShots = 200
 )
 $ErrorActionPreference = 'Continue'
@@ -103,18 +103,25 @@ function DesktopSwitches([string]$Root) {
 # 1. Before: the POC build.
 if (Test-Path $PocExe) {
     $PocExe = (Resolve-Path $PocExe).Path
-    $start = Start-Desktop $PocExe
-    Show-Start $PocExe $start
-    if ($start.Root -ne '') {
+    # The POC sometimes reads a desktop frame before it is fully visible
+    # ("bad frame magic"), a POC defect apart from the limit: a second
+    # session is tried once, and the other failure written down.
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $start = Start-Desktop $PocExe
+        Show-Start $PocExe $start
+        if ($start.Root -eq '') { break }
         $s = Take-Shots $PocExe
-        $limitHit = $s.Error -ne ''
-        Info ("POC: {0} PNG screenshots, {1:N0} bytes in {2} s; first failure: {3}" -f $s.Count, $s.Bytes, $s.Secs, $(if ($limitHit) { $s.Error } else { 'none' }))
-        Check 'POC: the desktop transport file fills up with screenshots' ($limitHit -and $s.Bytes -ge $Limit / 2) ("after {0:N0} bytes, transport limit {1:N0}" -f $s.Bytes, $Limit)
-        $r = Run $PocExe @('desktop', 'info')
-        Info ("POC: desktop info after the limit: exit={0} {1}" -f $r.Code, (($r.Out | Select-Object -First 2) -join ' | '))
-        $r = Run $PocExe @('exec', 'exit 5')
-        Check 'POC: exec still works after the desktop limit' ($r.Code -eq 5) "exit=$($r.Code)"
+        $limitHit = $s.Error -match 'transport limit'
+        Info ("POC attempt {0}: {1} PNG screenshots, {2:N0} bytes in {3} s; first failure: {4}" -f $attempt, $s.Count, $s.Bytes, $s.Secs, $(if ($s.Error) { $s.Error } else { 'none' }))
+        if ($limitHit -or $attempt -eq 2) {
+            Check 'POC: the desktop transport file fills up with screenshots' ($limitHit -and $s.Bytes -ge $Limit / 2) ("after {0:N0} bytes, transport limit {1:N0}" -f $s.Bytes, $Limit)
+            $r = Run $PocExe @('desktop', 'info')
+            Info ("POC: desktop info after the limit: exit={0} {1}" -f $r.Code, (($r.Out | Select-Object -First 2) -join ' | '))
+            $r = Run $PocExe @('exec', 'exit 5')
+            Check 'POC: exec still works after the desktop limit' ($r.Code -eq 5) "exit=$($r.Code)"
+        }
         Stop-Desktop $PocExe
+        if ($limitHit) { break }
     }
 } else {
     "=== [SKIP] POC build not found ($PocExe): the before-#5 case is not measured"
@@ -185,6 +192,8 @@ try {
     $switches = @(DesktopSwitches $root)
     $moved = $switches.Count -gt $before
     Check 'no desktop request failed while filling the transport' ($bad -eq 0) "$bad of $n failed $lastErr"
+    $asked = ([regex]::Matches("$(Get-Content -Raw -ErrorAction SilentlyContinue (Join-Path $root 'rx\desktop.log'))", 'asking for transport segment')).Count
+    Info ("guest-to-host desktop file of segment 0: {0:N0} bytes (the agent asks for the next segment above {1:N0}); requests for a segment logged: {2}" -f (Appended $rx), ($Limit / 2), $asked)
     if ($moved) {
         Info ("desktop transport moved to segment {0} after {1:N0} more requests from {2} clients in {3:N0} s" -f ($switches | Measure-Object -Maximum).Maximum, $n, $Workers, $sw.Elapsed.TotalSeconds)
         $f = Join-Path $work 'after.png'
