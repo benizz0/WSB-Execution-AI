@@ -1200,14 +1200,25 @@ pub fn run_host(local: bool, keep: bool) -> Result<(), String> {
     if let Some(mut c) = child {
         let _ = c.wait();
     }
+    // The probe only writes files into rx: no sub-folder is entered here,
+    // whether the sandbox stopped or not (one would be quarantined).
     if let Some(id) = &sandbox_id {
         match sandbox::wsb_stop(id, Duration::from_secs(60)) {
             Ok(()) => println!("== sandbox {id} stopped"),
             Err(e) => eprintln!("== {e}"),
         }
     }
-    if !keep && let Err(e) = sandbox::cleanup_session(&layout, Duration::from_secs(30)) {
-        eprintln!("== cleanup: {e}");
+    if !keep {
+        match sandbox::cleanup_session(
+            &layout,
+            &home,
+            sandbox::RxWriter::MaybeRunning,
+            Duration::from_secs(30),
+        ) {
+            Ok(None) => {}
+            Ok(Some(q)) => eprintln!("== cleanup: sandbox files moved to {}", q.display()),
+            Err(e) => eprintln!("== cleanup: {e}"),
+        }
     }
     result.map(|_| ())
 }

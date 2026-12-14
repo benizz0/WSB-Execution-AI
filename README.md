@@ -21,7 +21,7 @@ Sandbox is the only boundary (see [poc/docs/security.md](poc/docs/security.md)).
 | [`mcp/`](mcp/README.md) | `wsb-mcp.exe`: MCP server that exposes the core to an AI client | to be built |
 | [`skills/`](skills/README.md) | Skill(s) that teach the agent the workflow and the traps | to be written |
 | `tests/sandbox/` | Real Windows Sandbox scenarios (acceptance, robustness, desktop), copied from `poc/scripts/` | passing |
-| [`docs/`](docs/toolkit.md) | Toolkit-level documents: production plan ([French](docs/toolkit.fr.md)) | |
+| [`docs/`](docs/toolkit.md) | Toolkit-level documents: production plan ([French](docs/toolkit.fr.md)), [disk guard](docs/disk-guard.md), spikes | |
 
 The root `Cargo.toml` is a workspace (`core`, `agent`, `tools/wsb-toolkit`);
 `poc/` is excluded and builds on its own. All executables link the core
@@ -44,6 +44,12 @@ modules will first call `wsb-toolkit.exe --json`, and may load
 commands are those of the POC (`start`, `status`, `exec`, `desktop ...`,
 `benchmark`, `diag fs`, `stop`): see [poc/README.md](poc/README.md) for
 requirements, commands and limits, and `wsb-toolkit help`.
+
+`start` refuses to run with less than 10 GiB free on the volume of the
+bridge home, and a guard process stops the session if free space drops
+below that or if the sandbox writes more than 4 GiB to its `rx\` folder
+(`--min-free-space`, `--max-session-bytes`): see
+[docs/disk-guard.md](docs/disk-guard.md).
 
 ## Build and test
 

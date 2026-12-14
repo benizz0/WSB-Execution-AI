@@ -29,6 +29,7 @@ struct Session {
     home: PathBuf,
     root: PathBuf,
     agent_pid: u32,
+    guard_pid: u32,
 }
 
 fn home_for(name: &str) -> PathBuf {
@@ -49,8 +50,11 @@ impl Session {
     fn start(name: &str, extra: &[&str]) -> Self {
         agent_bin();
         let home = home_for(name);
+        // CI disks may have less than the 10 GiB default free: the
+        // threshold has its own tests below.
         let out = cmd(&home)
             .args(["start", "--local", "--handshake-timeout", "20"])
+            .args(["--min-free-space", "1048576"])
             .args(extra)
             .output()
             .unwrap();
@@ -75,10 +79,17 @@ impl Session {
             .unwrap()
             .parse()
             .unwrap();
+        let guard_pid = field("disk guard: pid ")
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
         Self {
             home,
             root,
             agent_pid,
+            guard_pid,
         }
     }
 
@@ -115,12 +126,14 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.stop();
-        // Never leave a local agent behind, even if a test failed.
-        let _ = Command::new("taskkill")
-            .args(["/F", "/PID", &self.agent_pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // Never leave a local agent or a guard behind, even if a test failed.
+        for pid in [self.agent_pid, self.guard_pid] {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -141,6 +154,25 @@ fn wait_output(child: Child, limit: Duration) -> Output {
                 .status();
             panic!("process did not finish within {limit:?}");
         }
+    }
+}
+
+fn process_running(pid: u32) -> bool {
+    let q = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .unwrap();
+    text(&q.stdout).contains(&pid.to_string())
+}
+
+fn wait_gone(pid: u32, what: &str) {
+    let t = Instant::now();
+    while process_running(pid) {
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "{what} still running"
+        );
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -299,19 +331,182 @@ fn stop_cleans_up() {
     assert!(!s.home.join("session.state").exists());
     let st = cmd(&s.home).arg("status").output().unwrap();
     assert_eq!(code(&st), 1);
-    // The agent process is gone.
+    // The agent and the disk guard are gone.
+    wait_gone(s.agent_pid, "agent");
+    wait_gone(s.guard_pid, "disk guard");
+}
+
+fn mklink_junction(link: &Path, target: &Path) {
+    let ok = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "mklink /J {} failed", link.display());
+}
+
+#[test]
+fn stop_removes_sandbox_sub_folders_and_next_start_works() {
+    let s = Session::start("rxtree", &[]);
+    assert_eq!(code(&s.exec(&["exit 0"])), 0);
+    // What a sandbox process could leave in rx: nested folders, and
+    // junctions to host folders whose content must survive the cleanup.
+    let outside = home_for("rxtree-outside");
+    std::fs::write(outside.join("keep.txt"), b"host data").unwrap();
+    let rx = s.root.join("rx");
+    std::fs::create_dir_all(rx.join("sub").join("deeper")).unwrap();
+    std::fs::write(rx.join("sub").join("file"), b"x").unwrap();
+    std::fs::write(rx.join("sub").join("deeper").join("ro"), b"y").unwrap();
+    let mut p = std::fs::metadata(rx.join("sub").join("deeper").join("ro"))
+        .unwrap()
+        .permissions();
+    p.set_readonly(true);
+    std::fs::set_permissions(rx.join("sub").join("deeper").join("ro"), p).unwrap();
+    mklink_junction(&rx.join("link"), &outside);
+    mklink_junction(&rx.join("sub").join("link"), &outside);
+
+    let o = s.stop();
+    assert!(o.status.success(), "stop failed: {}", text(&o.stderr));
+    assert!(!s.root.exists(), "session dir still present");
+    assert!(!s.home.join("session.state").exists());
+    assert!(
+        outside.join("keep.txt").is_file(),
+        "a junction target was deleted"
+    );
+    wait_gone(s.agent_pid, "agent");
+    wait_gone(s.guard_pid, "disk guard");
+
+    // The next session starts normally in the same home.
+    let o = cmd(&s.home)
+        .args(["start", "--local", "--handshake-timeout", "20"])
+        .args(["--min-free-space", "1048576"])
+        .output()
+        .unwrap();
+    let out = text(&o.stdout);
+    let pid = |p: &str, sep: char| -> u32 {
+        out.lines()
+            .find_map(|l| l.strip_prefix(p))
+            .and_then(|v| v.split(sep).next())
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    // Owns the second session: stopped (and its processes killed) on drop.
+    let next = Session {
+        home: s.home.clone(),
+        root: PathBuf::new(),
+        agent_pid: pid("agent: pid ", ' '),
+        guard_pid: pid("disk guard: pid ", ','),
+    };
+    assert!(
+        o.status.success(),
+        "second start failed: {out}\n{}",
+        text(&o.stderr)
+    );
+    assert_eq!(code(&next.exec(&["exit 7"])), 7);
+    drop(next);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn start_refuses_low_free_space() {
+    let home = home_for("lowfree");
+    let o = cmd(&home)
+        .args(["start", "--local", "--handshake-timeout", "20"])
+        .args(["--min-free-space", &u64::MAX.to_string()])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 1);
+    let err = text(&o.stderr);
+    assert!(
+        err.contains("free space") && err.contains("--min-free-space"),
+        "{err}"
+    );
+    assert!(!home.join("session.state").exists());
+    let sessions = home.join("sessions");
+    let left = std::fs::read_dir(&sessions).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "a session folder was created");
+}
+
+#[test]
+fn start_refuses_session_cap_below_transport_limits() {
+    let home = home_for("smallcap");
+    let o = cmd(&home)
+        .args(["start", "--local", "--min-free-space", "0"])
+        .args(["--max-session-bytes", "1000000"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 1);
+    assert!(
+        text(&o.stderr).contains("--max-session-bytes must be at least"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert!(!home.join("session.state").exists());
+}
+
+#[test]
+fn guard_is_reported_by_status() {
+    let s = Session::start("guardstatus", &[]);
+    assert!(process_running(s.guard_pid), "guard not running");
+    let o = cmd(&s.home).arg("status").output().unwrap();
+    assert_eq!(code(&o), 0, "{}", text(&o.stdout));
+    let out = text(&o.stdout);
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("disk guard:"))
+        .unwrap_or_else(|| panic!("no guard line in {out}"));
+    assert!(line.contains("(running)"), "{line}");
+    assert!(
+        line.contains("session") && line.contains("of 4.0 GiB"),
+        "{line}"
+    );
+}
+
+#[test]
+fn guard_stops_session_over_byte_cap() {
+    // Smallest accepted cap for a 64 KiB transport: 64 KiB + 16 MiB.
+    let cap = 65536 + 16 * 1024 * 1024;
+    let s = Session::start(
+        "guardcap",
+        &[
+            "--max-file-size",
+            "65536",
+            "--max-session-bytes",
+            &cap.to_string(),
+            "--guard-interval-ms",
+            "100",
+        ],
+    );
+    assert_eq!(code(&s.exec(&["exit 0"])), 0);
+    // What a sandbox process could do: write into rx, mostly in an
+    // alternate data stream (not part of the plain file size).
+    let junk = s.root.join("rx").join("junk.bin");
+    std::fs::write(&junk, vec![0u8; 1024]).unwrap();
+    std::fs::write(format!("{}:hidden", junk.display()), vec![0u8; cap + 1]).unwrap();
     let t = Instant::now();
-    loop {
-        let q = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {}", s.agent_pid), "/NH"])
-            .output()
-            .unwrap();
-        if !text(&q.stdout).contains(&s.agent_pid.to_string()) {
-            break;
-        }
-        assert!(t.elapsed() < Duration::from_secs(10), "agent still running");
-        std::thread::sleep(Duration::from_millis(200));
+    while s.home.join("session.state").exists() {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "guard did not stop the session"
+        );
+        std::thread::sleep(Duration::from_millis(100));
     }
+    wait_gone(s.agent_pid, "agent");
+    wait_gone(s.guard_pid, "disk guard");
+    let why = std::fs::read_to_string(s.home.join("guard-stop.txt")).unwrap();
+    assert!(why.contains("--max-session-bytes"), "{why}");
+    assert!(!s.root.exists(), "session dir still present");
+    // The CLI explains why the session is gone.
+    let o = s.exec(&["exit 0"]);
+    assert_eq!(code(&o), 125);
+    assert!(
+        text(&o.stderr).contains("disk guard"),
+        "{}",
+        text(&o.stderr)
+    );
 }
 
 #[test]
