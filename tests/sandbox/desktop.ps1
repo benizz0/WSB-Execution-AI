@@ -2,9 +2,13 @@
 # Starts a session with --desktop, drives the desktop (keyboard, mouse,
 # windows), simulates a client disconnection, reconnects and stops.
 # Screenshots are written to -OutDir. Uses the release build by default.
+# The desktop transport file is set to its minimum (16 MiB) and more PNG
+# screenshots than it can hold are taken: each screenshot travels in its
+# own file in rx\shots\ (#5), removed by the host once read.
 param(
     [string]$Bin = "$PSScriptRoot\..\..\target\release\wsb-toolkit.exe",
-    [string]$OutDir = "$env:TEMP\wsb-bridge-desktop"
+    [string]$OutDir = "$env:TEMP\wsb-bridge-desktop",
+    [int]$MaxShots = 1000
 )
 # Native stderr must not become terminating errors (Windows PowerShell 5.1).
 $ErrorActionPreference = 'Continue'
@@ -26,10 +30,33 @@ function Step([string]$name, [string[]]$a, [scriptblock]$check = { $r.Code -eq 0
     $r.Out -split "`n" | Select-Object -First 6 | ForEach-Object { "    $_" }
 }
 
-Step 'start --desktop' @('start', '--desktop') { $r.Code -eq 0 -and $r.Out -match 'desktop: agent pid' }
+$DesktopLimit = 16777216
+Step 'start --desktop' @('start', '--desktop', '--desktop-max-file-size', "$DesktopLimit") { $r.Code -eq 0 -and $r.Out -match 'desktop: agent pid' }
 try {
+    $session = ((Invoke-Bridge @('status')).Out -split "`n" | Where-Object { $_ -match '^session: ' } | Select-Object -First 1) -replace '^session: ', ''
+    $session = $session.Trim()
     Step 'info' @('desktop', 'info') { $r.Out -match 'input desktop: Default' }
     Step 'screenshot png' @('desktop', 'screenshot', '-o', "$OutDir\1-initial.png")
+
+    # More screenshots than the desktop transport file holds (#5): at least
+    # twice its size in PNG bytes.
+    $t = [Diagnostics.Stopwatch]::StartNew()
+    $total = 0; $n = 0; $err = ''
+    while ($total -lt 2 * $DesktopLimit -and $n -lt $MaxShots) {
+        $f = "$OutDir\many.png"
+        $r = Invoke-Bridge @('desktop', 'screenshot', '-o', $f)
+        if ($r.Code -ne 0) { $err = $r.Out; break }
+        $total += (Get-Item $f).Length; $n++
+    }
+    Remove-Item "$OutDir\many.png" -ErrorAction SilentlyContinue
+    $ok = $err -eq '' -and $total -ge 2 * $DesktopLimit
+    if (-not $ok) { $failures++ }
+    '{0} {1} PNG screenshots, {2:N0} bytes through a {3:N0}-byte desktop transport ({4:N0} ms)' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $n, $total, $DesktopLimit, $t.Elapsed.TotalMilliseconds
+    if ($err) { "    $err" }
+    $left = @(Get-ChildItem -Force "$session\rx\shots" -ErrorAction SilentlyContinue)
+    $ok = $session -ne '' -and $left.Count -eq 0
+    if (-not $ok) { $failures++ }
+    '{0} rx\shots empty after the screenshots ({1} left)' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $left.Count
     Step 'key win+r' @('desktop', 'key', 'win+r'); Start-Sleep 1.5
     Step 'type cmd' @('desktop', 'type', 'cmd')
     Step 'key enter' @('desktop', 'key', 'enter'); Start-Sleep 2.5

@@ -4,11 +4,16 @@
 //! pair of transport files.
 //!
 //! Requests are processed one at a time, in order. Coordinates are logical
-//! (see [`crate::protocol::desktop`]).
+//! (see [`crate::protocol::desktop`]). Screenshots are written to their own
+//! files in `rx\shots\`, next to the guest-to-host transport file.
 
+use std::collections::hash_map::RandomState;
 use std::ffi::c_void;
+use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, Write};
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -50,8 +55,8 @@ use windows_sys::core::GUID;
 use super::agent::{agent_info, handshake, instance_mutex_name};
 use super::log;
 use crate::protocol::desktop::{
-    DesktopRequest, DesktopResult, ImageFormat, ImageInfo, MouseButton, is_extended_key,
-    logical_size, to_physical,
+    DesktopRequest, DesktopResult, IMAGE_ID_LEN, ImageFile, ImageFormat, ImageInfo, MouseButton,
+    SHOTS_DIR, image_file_name, is_extended_key, logical_size, to_physical,
 };
 use crate::protocol::{
     ErrorCode, ErrorPayload, Frame, FrameReader, HEADER_LEN, MessageType, ReadError,
@@ -59,6 +64,7 @@ use crate::protocol::{
 };
 use crate::transport::{FileReader, FileWriter, G2H_FORMAT, H2G_FORMAT, PollConfig};
 use crate::win;
+use wsb_core::sha256;
 
 /// Bytes kept free at the end of the guest-to-host file to report a
 /// transport-limit error.
@@ -127,6 +133,12 @@ pub fn run(cfg: DesktopConfig) -> Result<(), String> {
     )
     .map_err(|e| format!("open {}: {e}", cfg.rx_path.display()))?;
     let mut frames = FrameReader::new(reader, cfg.max_payload);
+    // `rx\shots\`: same read-write mapping as the guest-to-host file.
+    let shots_dir = cfg
+        .rx_path
+        .parent()
+        .ok_or("the guest-to-host file has no parent folder")?
+        .join(SHOTS_DIR);
     let info = format!("{};role=desktop;session={}", agent_info(), session_id());
     let max_payload_out = handshake(
         &mut frames,
@@ -141,6 +153,8 @@ pub fn run(cfg: DesktopConfig) -> Result<(), String> {
         writer,
         max_payload_out,
         gdiplus: None,
+        shots_dir,
+        shot_count: 0,
     };
     agent.main_loop(&mut frames)
 }
@@ -151,6 +165,10 @@ struct DesktopAgent {
     writer: FileWriter,
     max_payload_out: u32,
     gdiplus: Option<Gdiplus>,
+    /// Folder of the screenshot files (`rx\shots\`).
+    shots_dir: PathBuf,
+    /// Screenshots written so far (part of the unique file id).
+    shot_count: u64,
 }
 
 enum Reply {
@@ -232,23 +250,61 @@ impl DesktopAgent {
                 self.send(Frame::new(MessageType::DesktopResult, sid, r))
             }
             Ok(Reply::Image(info, data)) => {
+                self.shot_count += 1;
+                let name = image_file_name(&self.unique_id(), info.format);
+                let path = self.shots_dir.join(&name);
+                if let Err(e) = publish_file(&self.shots_dir, &name, &data) {
+                    let msg = format!("cannot write the screenshot file {name}: {e}");
+                    log(&msg);
+                    return self.error(sid, ErrorCode::DesktopFailed, msg);
+                }
                 log(&format!(
-                    "screenshot {}x{} {} bytes ({ms} ms)",
+                    "screenshot {}x{} {} bytes, {name} ({ms} ms)",
                     info.width,
                     info.height,
                     data.len()
                 ));
-                for chunk in data.chunks(self.max_payload_out as usize) {
-                    self.send(Frame::new(MessageType::DesktopData, sid, chunk.to_vec()))?;
+                let r = DesktopResult::Image(ImageFile {
+                    info,
+                    name,
+                    sha256: sha256::digest(&data),
+                })
+                .encode();
+                let sent = self.send(Frame::new(MessageType::DesktopResult, sid, r));
+                if sent.is_err() {
+                    // Nobody will read it.
+                    let _ = fs::remove_file(&path);
                 }
-                let r = DesktopResult::Image(info).encode();
-                self.send(Frame::new(MessageType::DesktopResult, sid, r))
+                sent
             }
             Err(e) => {
                 log(&format!("{} failed: {e}", req.op_name()));
                 self.error(sid, ErrorCode::DesktopFailed, e)
             }
         }
+    }
+
+    /// Id of a new screenshot file: unique within the session (the folder
+    /// is per session), never reused. Mixes randomly keyed hashes of the
+    /// standard library (seeded by the OS), the process id, the time and a
+    /// counter.
+    fn unique_id(&self) -> [u8; IMAGE_ID_LEN] {
+        let mut h = sha256::Sha256::new();
+        for _ in 0..2 {
+            let mut r = RandomState::new().build_hasher();
+            r.write_u64(self.shot_count);
+            h.update(&r.finish().to_le_bytes());
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        h.update(&now.as_nanos().to_le_bytes());
+        h.update(&std::process::id().to_le_bytes());
+        h.update(&self.shot_count.to_le_bytes());
+        let d = h.finish();
+        let mut id = [0u8; IMAGE_ID_LEN];
+        id.copy_from_slice(&d[..IMAGE_ID_LEN]);
+        id
     }
 
     fn execute(&mut self, req: &DesktopRequest) -> Result<Reply, String> {
@@ -360,6 +416,29 @@ impl DesktopAgent {
             DesktopRequest::Activate(query) => activate(query).map(Reply::Text),
         }
     }
+}
+
+/// Write `data` to `dir\name` so that the host can never see it incomplete:
+/// written under a temporary name in the same folder, closed, then renamed
+/// (spike #4: a guest rename in `rx\` is seen on the host as one step). The
+/// name is announced only after this returns.
+fn publish_file(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
+    match fs::create_dir(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    let tmp = dir.join(format!("{stem}.tmp"));
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(data));
+    let renamed = written.and_then(|()| fs::rename(&tmp, dir.join(name)));
+    if renamed.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    renamed
 }
 
 fn session_id() -> u32 {

@@ -467,8 +467,8 @@ fn guard_is_reported_by_status() {
 
 #[test]
 fn guard_stops_session_over_byte_cap() {
-    // Smallest accepted cap for a 64 KiB transport: 64 KiB + 16 MiB.
-    let cap = 65536 + 16 * 1024 * 1024;
+    // Smallest accepted cap for a 64 KiB transport: 64 KiB + the margin.
+    let cap = 65536 + wsb_core::host::guard::SESSION_BYTES_MARGIN as usize;
     let s = Session::start(
         "guardcap",
         &[

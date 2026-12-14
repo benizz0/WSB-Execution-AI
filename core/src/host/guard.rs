@@ -36,8 +36,11 @@ use crate::win;
 pub const DEFAULT_MIN_FREE_SPACE: u64 = 10 * 1024 * 1024 * 1024;
 /// Default cap on the bytes under the session `rx\` folder: 4 GiB.
 pub const DEFAULT_MAX_SESSION_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Margin over the transport files for logs and future per-file data.
-pub const SESSION_BYTES_MARGIN: u64 = 16 * 1024 * 1024;
+/// Margin over the transport files: 16 MiB for the logs, plus one
+/// screenshot file of the largest accepted size (in `rx\shots\` until the
+/// host has read and removed it).
+pub const SESSION_BYTES_MARGIN: u64 =
+    16 * 1024 * 1024 + crate::protocol::desktop::MAX_IMAGE_BYTES as u64;
 /// Default interval between two checks of the guard process.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(1);
 /// Scan bounds: deeper or larger trees count as a violation.
@@ -775,6 +778,10 @@ mod tests {
             6000 + SESSION_BYTES_MARGIN
         );
         assert!(DEFAULT_MAX_SESSION_BYTES >= min_session_bytes(256 << 20, Some(1 << 30)));
+        // A screenshot file of the largest size fits in the margin.
+        assert!(
+            SESSION_BYTES_MARGIN >= crate::protocol::desktop::MAX_IMAGE_BYTES as u64 + (16 << 20)
+        );
     }
 
     #[test]
