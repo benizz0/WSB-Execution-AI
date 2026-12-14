@@ -214,6 +214,9 @@ try {
     } else {
         Info ("desktop transport still in segment 0 after {0:N0} requests from {1} clients in {2:N0} s (-MaxMinutes {3}); see the projection above" -f $n, $Workers, $sw.Elapsed.TotalSeconds, $MaxMinutes)
     }
+} catch {
+    # An error of the script itself is a failure, not a silent stop.
+    Check 'script ran to the end' $false "$_"
 } finally {
     Stop-Desktop $Exe
     Check 'session folder removed' (-not (Test-Path $root)) $root

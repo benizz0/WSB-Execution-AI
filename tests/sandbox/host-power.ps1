@@ -151,6 +151,9 @@ try {
             }
         }
     }
+} catch {
+    # An error of the script itself is a failure, not a silent stop.
+    Check 'script ran to the end' $false "$_"
 } finally {
     $r = Run @('stop')
     Check 'stop' ($r.Code -eq 0) "exit=$($r.Code)"

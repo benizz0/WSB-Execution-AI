@@ -47,7 +47,8 @@ function Field($r, [string]$Key) {
 }
 function Show($r) { $r.Out | Select-Object -First 6 | ForEach-Object { "    $_" } }
 
-$AgentQuery = 'Get-Process wsb-agent -ErrorAction SilentlyContinue | ForEach-Object { "agent: {0} {1} {2}" -f $_.Id, $_.WorkingSet64, $_.HandleCount }'
+# exec hands it to powershell.exe -Command, which drops double quotes.
+$AgentQuery = 'Get-Process wsb-agent -ErrorAction SilentlyContinue | ForEach-Object { ''agent: {0} {1} {2}'' -f $_.Id, $_.WorkingSet64, $_.HandleCount }'
 $shot = Join-Path $work 'shot.jpg'
 $script:ops = 0
 $script:failed = 0
@@ -65,7 +66,7 @@ function Sample([string]$Phase) {
     $s = Run @('desktop', 'screenshot', '--format', 'jpeg', '-o', $shot)
     $a = Run @('exec', '--shell', 'powershell', $AgentQuery)
     $ws = 0; $handles = 0; $n = 0
-    foreach ($l in @($a.Out | Where-Object { $_ -like 'agent: *' })) {
+    foreach ($l in @($a.Out | Where-Object { $_ -match '^agent: \d+ \d+ \d+$' })) {
         $p = ($l -replace '^agent: ', '') -split ' '
         $ws += [long]$p[1]; $handles += [int]$p[2]; $n++
     }
@@ -127,6 +128,9 @@ try {
     $bad = @($samples | Where-Object { -not $_.exec_ok -or -not $_.shot_ok }).Count
     Check 'every sample answered (exec and screenshot)' ($bad -eq 0) "$bad of $($samples.Count) samples failed"
     Check 'both agents still running at the end' ($last.agents -eq 2) "$($last.agents) wsb-agent processes"
+} catch {
+    # An error of the script itself is a failure, not a silent stop.
+    Check 'script ran to the end' $false "$_"
 } finally {
     $r = Run @('stop')
     Check 'stop' ($r.Code -eq 0) ("exit={0} ({1:N1} s)" -f $r.Code, ($r.Ms / 1000))
