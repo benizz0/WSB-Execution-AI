@@ -26,6 +26,15 @@ the logs (16 MiB) and one screenshot file of the largest accepted size
 (64 MiB) waiting in `rx\shots\` for the host to read and remove it.
 `start` refuses a smaller cap.
 
+Since segment rotation (issue #6), the transport limits apply to one
+segment file each, not to the session: the agent asks for the next segment
+when its guest-to-host file is half full, and the files of the segment it
+left are deleted as soon as no running client reads them. `rx\` then holds
+the current segment and, for a short time, the one just left (deleted when
+a client reads past its last frame). A long session no longer ends at the
+transport limit, so the cap above is what bounds the data the sandbox can
+leave in `rx\` at one time, not the total it can send.
+
 Free space is the space available to the current user
 (`GetDiskFreeSpaceExW`), so NTFS quotas of the user are included.
 
