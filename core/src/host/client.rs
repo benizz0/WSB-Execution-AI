@@ -7,6 +7,7 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,9 +24,10 @@ use super::sandbox::{
 use super::staging::{self, PutLimits, Staged};
 use crate::protocol::{
     DEFAULT_MAX_PAYLOAD, ErrorCode, ErrorPayload, ExecRequest, ExitReason, ExitStatus, Frame,
-    FrameReader, Hello, MAX_SUPPORTED_VERSION, MIN_SUPPORTED_VERSION, MessageType, ReadError,
-    SESSION_STREAM, write_frame,
+    FrameReader, HEADER_LEN, Hello, MAX_SUPPORTED_VERSION, MIN_SUPPORTED_VERSION, MessageType,
+    ReadError, Rotate, SESSION_STREAM, write_frame,
 };
+use crate::transport::file_stream::{create_segment_file, segment_path};
 use crate::transport::{
     DEFAULT_MAX_FILE_SIZE, FileReader, FileWriter, G2H_FORMAT, H2G_FORMAT, PollConfig,
     TransportError, create_transport_file,
@@ -328,6 +330,10 @@ pub enum ChannelKind {
     Desktop,
 }
 
+/// Files of a channel. `tx`, `rx` and the identities are those of segment 0;
+/// the files of segment n are derived with [`segment_path`] and their
+/// identities are kept in the lock file.
+#[derive(Clone)]
 struct ChannelFiles {
     tx: PathBuf,
     rx: PathBuf,
@@ -369,16 +375,201 @@ fn channel_files(state: &SessionState, kind: ChannelKind) -> Result<ChannelFiles
 /// connected at the same time: writes to the host-to-guest file are
 /// serialized with a lock on `host.lock`, and each process filters the
 /// guest-to-host file by stream id.
+///
+/// The transport moves from one pair of files ("segment") to the next
+/// before a file fills up (issue #6): a host writer starts the next
+/// segment when the host-to-guest file is half full, a reader when the
+/// agent asks for it (`RotateRequest`). Starting a segment creates its
+/// files, records it in `host.lock` and ends the current host-to-guest file
+/// with `Rotate(n)`; every writer then writes to the new file. The agent
+/// switches when it reads `Rotate(n)` and ends its guest-to-host file with
+/// the same frame, which readers follow (see [`SegmentFrames`]).
 pub struct HostChannel {
     pub state: SessionState,
+    files: ChannelFiles,
     writer: FileWriter,
-    lock: File,
-    pub frames: FrameReader,
+    /// Segment of `writer`.
+    write_segment: u64,
+    lock: Arc<File>,
+    /// Warned that the next segment could not be started.
+    rotation_warned: bool,
+    /// Guest-to-host frames, across segments.
+    pub frames: SegmentFrames,
 }
 
-// host.lock layout: [0..4] next stream id (u32 LE), [8..16] rx checkpoint (u64 LE)
+// host.lock layout, u64 LE fields:
+//   0  next stream id
+//   8  rx checkpoint: offset in the guest-to-host file of segment [16]
+//  16  segment of the rx checkpoint
+//  24  current segment: the one host writers append to
+//  32  lowest segment whose files may still exist
+//  64  READER_SLOTS reader slots: process id (0: free), segment it reads.
+//      Files of a segment are deleted only once every reader is past it.
+//  LOCK_TABLE  identities of segment n >= 1 (segment 0: in the session
+//      state) at LOCK_TABLE + 40 * (n - 1): segment, tx volume serial,
+//      tx file index, rx volume serial, rx file index
+// A lock file written by an older build (16 bytes) reads as segment 0.
 const LOCK_COUNTER: u64 = 0;
 const LOCK_CHECKPOINT: u64 = 8;
+const LOCK_CHECKPOINT_SEGMENT: u64 = 16;
+const LOCK_SEGMENT: u64 = 24;
+const LOCK_RETIRED: u64 = 32;
+const LOCK_READERS: u64 = 64;
+const READER_SLOTS: u64 = 64;
+const LOCK_TABLE: u64 = LOCK_READERS + 16 * READER_SLOTS;
+const SEGMENT_ENTRY: u64 = 40;
+/// Room kept at the end of a host-to-guest file for the `Rotate` frame.
+const ROTATE_RESERVE: u64 = 4096;
+
+fn segment_entry(segment: u64) -> Result<u64, String> {
+    (segment - 1)
+        .checked_mul(SEGMENT_ENTRY)
+        .and_then(|o| o.checked_add(LOCK_TABLE))
+        .ok_or_else(|| format!("transport segment {segment} out of range"))
+}
+
+/// Is the process of a reader slot still running?
+fn reader_alive(pid: u64) -> bool {
+    pid == u64::from(std::process::id()) || !win::wait_pid_exit(pid as u32, Duration::ZERO)
+}
+
+/// Take a free reader slot (or one of a process that is gone).
+fn claim_reader_slot(g: &mut LockGuard<'_>, segment: u64) -> Result<Option<u64>, String> {
+    let me = u64::from(std::process::id());
+    for i in 0..READER_SLOTS {
+        let at = LOCK_READERS + 16 * i;
+        let pid = g.read_u64(at)?;
+        if pid == 0 || (pid != me && !reader_alive(pid)) {
+            g.write_u64(at + 8, segment)?;
+            g.write_u64(at, me)?;
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
+/// Lowest segment a running reader is in (`u64::MAX`: none).
+fn lowest_reader(g: &mut LockGuard<'_>) -> Result<u64, String> {
+    let mut low = u64::MAX;
+    for i in 0..READER_SLOTS {
+        let at = LOCK_READERS + 16 * i;
+        let pid = g.read_u64(at)?;
+        if pid != 0 && reader_alive(pid) {
+            low = low.min(g.read_u64(at + 8)?);
+        }
+    }
+    Ok(low)
+}
+
+fn segment_ids(
+    g: &mut LockGuard<'_>,
+    files: &ChannelFiles,
+    segment: u64,
+) -> Result<(FileIdentity, FileIdentity), String> {
+    if segment == 0 {
+        return Ok((files.tx_id, files.rx_id));
+    }
+    let at = segment_entry(segment)?;
+    if g.read_u64(at)? != segment {
+        return Err(format!("transport segment {segment} is unknown"));
+    }
+    let id = |vol: u64, index: u64| FileIdentity {
+        volume_serial: vol as u32,
+        file_index: index,
+    };
+    Ok((
+        id(g.read_u64(at + 8)?, g.read_u64(at + 16)?),
+        id(g.read_u64(at + 24)?, g.read_u64(at + 32)?),
+    ))
+}
+
+fn record_segment(
+    g: &mut LockGuard<'_>,
+    segment: u64,
+    tx: FileIdentity,
+    rx: FileIdentity,
+) -> Result<(), String> {
+    let at = segment_entry(segment)?;
+    g.write_u64(at + 8, u64::from(tx.volume_serial))?;
+    g.write_u64(at + 16, tx.file_index)?;
+    g.write_u64(at + 24, u64::from(rx.volume_serial))?;
+    g.write_u64(at + 32, rx.file_index)?;
+    g.write_u64(at, segment)
+}
+
+/// Create a file of a new segment, replacing one an interrupted rotation
+/// may have left.
+fn create_fresh(
+    path: &Path,
+    format: crate::transport::Format,
+    capacity: u64,
+    segment: u64,
+) -> Result<FileIdentity, String> {
+    match create_segment_file(path, format, capacity, segment) {
+        Err(TransportError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs::remove_file(path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+            create_segment_file(path, format, capacity, segment)
+        }
+        r => r,
+    }
+    .map_err(|e| format!("create {}: {e}", path.display()))
+}
+
+/// Start the next segment, `host.lock` held: create its files, record
+/// them, then end the current host-to-guest file with `Rotate`. Returns the
+/// new segment.
+fn rotate_locked(
+    g: &mut LockGuard<'_>,
+    files: &ChannelFiles,
+    max_payload: u32,
+) -> Result<u64, String> {
+    let cur = g.read_u64(LOCK_SEGMENT)?;
+    let next = cur
+        .checked_add(1)
+        .ok_or("transport segment numbers exhausted")?;
+    let (cur_tx_id, _) = segment_ids(g, files, cur)?;
+    let mut old = FileWriter::open(
+        &segment_path(&files.tx, cur),
+        H2G_FORMAT,
+        files.max_file_size,
+        false,
+        true,
+        Some(cur_tx_id),
+    )
+    .map_err(|e| format!("open host-to-guest file: {e}"))?;
+    let tx = segment_path(&files.tx, next);
+    let rx = segment_path(&files.rx, next);
+    let discard = || {
+        let _ = fs::remove_file(&tx);
+        let _ = fs::remove_file(&rx);
+    };
+    let created = create_fresh(&tx, H2G_FORMAT, files.max_file_size, next).and_then(|tx_id| {
+        create_fresh(&rx, G2H_FORMAT, files.max_file_size, next).map(|rx_id| (tx_id, rx_id))
+    });
+    let (tx_id, rx_id) = created.inspect_err(|_| discard())?;
+    record_segment(g, next, tx_id, rx_id)?;
+    g.write_u64(LOCK_SEGMENT, next)?;
+    let frame = Frame::new(
+        MessageType::Rotate,
+        SESSION_STREAM,
+        Rotate { segment: next }.encode(),
+    );
+    if let Err(e) = write_frame(&mut old, &frame, max_payload) {
+        let _ = g.write_u64(LOCK_SEGMENT, cur);
+        discard();
+        return Err(format!("cannot announce transport segment {next}: {e}"));
+    }
+    Ok(next)
+}
+
+/// Open the lock file of a channel.
+fn open_lock(files: &ChannelFiles) -> Result<File, String> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&files.lock)
+        .map_err(|e| format!("open {}: {e}", files.lock.display()))
+}
 
 impl HostChannel {
     pub fn open(state: SessionState, poll: PollConfig) -> Result<Self, String> {
@@ -391,44 +582,100 @@ impl HostChannel {
         poll: PollConfig,
     ) -> Result<Self, String> {
         let files = channel_files(&state, kind)?;
+        let lock = Arc::new(open_lock(&files)?);
+        let mut g = LockGuard::new(&lock)?;
+        // Our requests go to the current segment, so do the answers: older
+        // segments hold nothing for this process.
+        let segment = g.read_u64(LOCK_SEGMENT)?;
+        let (tx_id, rx_id) = segment_ids(&mut g, &files, segment)?;
         let writer = FileWriter::open(
-            &files.tx,
+            &segment_path(&files.tx, segment),
             H2G_FORMAT,
             files.max_file_size,
             false,
             true, // several CLI processes append, serialized by the lock file
-            Some(files.tx_id),
+            Some(tx_id),
         )
         .map_err(|e| format!("open host-to-guest file: {e}"))?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&files.lock)
-            .map_err(|e| format!("open {}: {e}", files.lock.display()))?;
         let mut reader = FileReader::open(
-            &files.rx,
+            &segment_path(&files.rx, segment),
             G2H_FORMAT,
             poll,
             files.max_file_size,
             false,
-            Some(files.rx_id),
+            Some(rx_id),
         )
         .map_err(|e| format!("open guest-to-host file: {e}"))?;
-        let mut ch_lock = LockGuard::new(&lock)?;
-        let checkpoint = ch_lock.read_u64(LOCK_CHECKPOINT)?;
-        drop(ch_lock);
-        reader.set_offset(checkpoint);
-        let frames = FrameReader::new(reader, state.max_payload);
+        if g.read_u64(LOCK_CHECKPOINT_SEGMENT)? == segment {
+            reader.set_offset(g.read_u64(LOCK_CHECKPOINT)?);
+        }
+        let slot = claim_reader_slot(&mut g, segment)?;
+        drop(g);
+        if slot.is_none() {
+            eprintln!(
+                "wsb-bridge: WARNING: more than {READER_SLOTS} clients of this session; this one may fail when the transport moves to a new segment"
+            );
+        }
+        let frames = SegmentFrames {
+            frames: FrameReader::new(reader, state.max_payload),
+            segment,
+            files: files.clone(),
+            lock: lock.clone(),
+            poll,
+            max_payload: state.max_payload,
+            slot,
+        };
         Ok(Self {
             state,
+            files,
             writer,
+            write_segment: segment,
             lock,
+            rotation_warned: false,
             frames,
         })
     }
 
+    /// Point `writer` at the current segment.
+    fn sync_writer(&mut self, g: &mut LockGuard<'_>) -> Result<(), String> {
+        let cur = g.read_u64(LOCK_SEGMENT)?;
+        if cur != self.write_segment {
+            let (tx_id, _) = segment_ids(g, &self.files, cur)?;
+            self.writer = FileWriter::open(
+                &segment_path(&self.files.tx, cur),
+                H2G_FORMAT,
+                self.files.max_file_size,
+                false,
+                true,
+                Some(tx_id),
+            )
+            .map_err(|e| format!("open host-to-guest file: {e}"))?;
+            self.write_segment = cur;
+        }
+        Ok(())
+    }
+
     pub fn send(&mut self, frame: &Frame) -> Result<(), String> {
-        let _g = LockGuard::new(&self.lock)?;
+        let lock = self.lock.clone();
+        let mut g = LockGuard::new(&lock)?;
+        self.sync_writer(&mut g)?;
+        let cap = self.files.max_file_size;
+        let len = (HEADER_LEN + frame.payload.len()) as u64;
+        let used = self.writer.refresh().map_err(|e| e.to_string())?;
+        let fits = used + len + ROTATE_RESERVE <= cap;
+        if !fits || used >= cap / 2 {
+            match rotate_locked(&mut g, &self.files, self.state.max_payload) {
+                Ok(_) => self.sync_writer(&mut g)?,
+                // Still room for this frame: the next one tries again.
+                Err(e) if fits => {
+                    if !self.rotation_warned {
+                        self.rotation_warned = true;
+                        eprintln!("wsb-bridge: cannot start the next transport segment: {e}");
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
         write_frame(&mut self.writer, frame, self.state.max_payload).map_err(|e| e.to_string())
     }
 
@@ -446,12 +693,169 @@ impl HostChannel {
     /// Remember a frame boundary so that later CLI processes do not rescan
     /// the whole guest-to-host file.
     pub fn save_checkpoint(&mut self) {
-        if let Some(off) = self.frames.boundary_offset()
+        self.frames.save_checkpoint();
+    }
+}
+
+/// Guest-to-host frames of a channel, across segments: follows the agent's
+/// `Rotate` frames to the next file and serves its `RotateRequest`s. Every
+/// other frame is returned.
+pub struct SegmentFrames {
+    frames: FrameReader,
+    /// Segment being read.
+    segment: u64,
+    files: ChannelFiles,
+    lock: Arc<File>,
+    poll: PollConfig,
+    max_payload: u32,
+    /// Reader slot in `host.lock`: keeps the files of our segment.
+    slot: Option<u64>,
+}
+
+impl Drop for SegmentFrames {
+    fn drop(&mut self) {
+        if let Some(i) = self.slot
             && let Ok(mut g) = LockGuard::new(&self.lock)
-            && let Ok(cur) = g.read_u64(LOCK_CHECKPOINT)
-            && off > cur
         {
+            let _ = g.write_u64(LOCK_READERS + 16 * i, 0);
+        }
+    }
+}
+
+impl SegmentFrames {
+    /// Read the next frame (see [`FrameReader::read_frame`]). A rotation the
+    /// host did not start, out of order, or not at the end of its file is a
+    /// transport error.
+    pub fn read_frame(
+        &mut self,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Frame, ReadError> {
+        loop {
+            let f = self.frames.read_frame(deadline, cancel)?;
+            if f.stream_id != SESSION_STREAM {
+                return Ok(f);
+            }
+            match f.msg_type {
+                MessageType::Rotate => self
+                    .follow(&f.payload)
+                    .map_err(|e| ReadError::Transport(TransportError::Disconnected(e)))?,
+                MessageType::RotateRequest => self.serve_request(&f.payload),
+                _ => return Ok(f),
+            }
+        }
+    }
+
+    /// Segment being read.
+    pub fn segment(&self) -> u64 {
+        self.segment
+    }
+
+    /// File offset of the start of the next frame in the current segment.
+    pub fn boundary_offset(&self) -> Option<u64> {
+        self.frames.boundary_offset()
+    }
+
+    /// The agent ended its guest-to-host file with `Rotate(n)`: go on in the
+    /// file of segment n. The agent has left the previous segment: its files
+    /// (and older ones) are deleted once no other reader is in them.
+    fn follow(&mut self, payload: &[u8]) -> Result<(), String> {
+        let seg = Rotate::decode(payload)
+            .map_err(|e| format!("invalid rotation from the agent: {e}"))?
+            .segment;
+        if Some(seg) != self.segment.checked_add(1) {
+            return Err(format!(
+                "unexpected rotation to segment {seg} at the end of segment {}",
+                self.segment
+            ));
+        }
+        let boundary = self.frames.boundary_offset();
+        if boundary != Some(self.frames.transport().offset()) {
+            return Err("data after the rotation frame".into());
+        }
+        let lock = self.lock.clone();
+        let mut g = LockGuard::new(&lock)?;
+        if seg > g.read_u64(LOCK_SEGMENT)? {
+            return Err(format!(
+                "rotation to segment {seg}, which the host did not start"
+            ));
+        }
+        let (_, rx_id) = segment_ids(&mut g, &self.files, seg)?;
+        let reader = FileReader::open(
+            &segment_path(&self.files.rx, seg),
+            G2H_FORMAT,
+            self.poll,
+            self.files.max_file_size,
+            false,
+            Some(rx_id),
+        )
+        .map_err(|e| format!("open guest-to-host file of segment {seg}: {e}"))?;
+        self.frames = FrameReader::new(reader, self.max_payload);
+        let left = self.segment;
+        self.segment = seg;
+        if let Some(i) = self.slot {
+            g.write_u64(LOCK_READERS + 16 * i + 8, seg)?;
+        }
+        if g.read_u64(LOCK_CHECKPOINT_SEGMENT)? < seg {
+            g.write_u64(LOCK_CHECKPOINT, 0)?;
+            g.write_u64(LOCK_CHECKPOINT_SEGMENT, seg)?;
+        }
+        let keep = lowest_reader(&mut g)?.min(left + 1);
+        let retired = g.read_u64(LOCK_RETIRED)?;
+        if retired < keep {
+            for k in retired..keep {
+                let _ = fs::remove_file(segment_path(&self.files.tx, k));
+                let _ = fs::remove_file(segment_path(&self.files.rx, k));
+            }
+            g.write_u64(LOCK_RETIRED, keep)?;
+        }
+        Ok(())
+    }
+
+    /// The agent asks for segment n: start it, unless that was done already
+    /// (every reader sees the request). Only a request from the current
+    /// segment, past a quarter of its file, is served: the guest cannot make
+    /// the host create files at will.
+    fn serve_request(&mut self, payload: &[u8]) {
+        let Ok(req) = Rotate::decode(payload) else {
+            return;
+        };
+        if self.frames.transport().offset() < self.files.max_file_size / 4 {
+            return;
+        }
+        let lock = self.lock.clone();
+        let Ok(mut g) = LockGuard::new(&lock) else {
+            return;
+        };
+        match g.read_u64(LOCK_SEGMENT) {
+            Ok(cur) if cur == self.segment && cur.checked_add(1) == Some(req.segment) => {}
+            _ => return,
+        }
+        if let Err(e) = rotate_locked(&mut g, &self.files, self.max_payload) {
+            eprintln!(
+                "wsb-bridge: cannot start transport segment {}: {e}",
+                req.segment
+            );
+        }
+    }
+
+    fn save_checkpoint(&mut self) {
+        let Some(off) = self.frames.boundary_offset() else {
+            return;
+        };
+        let lock = self.lock.clone();
+        let Ok(mut g) = LockGuard::new(&lock) else {
+            return;
+        };
+        let (Ok(seg), Ok(cur)) = (
+            g.read_u64(LOCK_CHECKPOINT_SEGMENT),
+            g.read_u64(LOCK_CHECKPOINT),
+        ) else {
+            return;
+        };
+        if (self.segment, off) > (seg, cur) {
             let _ = g.write_u64(LOCK_CHECKPOINT, off);
+            let _ = g.write_u64(LOCK_CHECKPOINT_SEGMENT, self.segment);
         }
     }
 }
@@ -626,7 +1030,10 @@ pub fn run_stream(
             }
             Ok(f) if f.stream_id == SESSION_STREAM && f.msg_type == MessageType::Error => {
                 if let Ok(p) = ErrorPayload::decode(&f.payload)
-                    && p.code == ErrorCode::TransportLimit
+                    && matches!(
+                        p.code,
+                        ErrorCode::TransportLimit | ErrorCode::RotationFailed
+                    )
                 {
                     break Err(StreamError::Bridge(format!(
                         "{}; stop and restart the session",
@@ -1305,6 +1712,52 @@ pub fn stop() -> Result<(), String> {
     Ok(())
 }
 
+/// Current segment of a channel and the length of its files.
+#[derive(Debug, Default)]
+pub struct TransportUsage {
+    pub segment: Option<u64>,
+    pub tx: Option<u64>,
+    pub rx: Option<u64>,
+}
+
+pub fn transport_usage(st: &SessionState, kind: ChannelKind) -> TransportUsage {
+    let mut u = TransportUsage::default();
+    let Ok(files) = channel_files(st, kind) else {
+        return u;
+    };
+    let Ok(lock) = open_lock(&files) else {
+        return u;
+    };
+    let Ok(mut g) = LockGuard::new(&lock) else {
+        return u;
+    };
+    let Ok(seg) = g.read_u64(LOCK_SEGMENT) else {
+        return u;
+    };
+    u.segment = Some(seg);
+    let Ok((tx_id, rx_id)) = segment_ids(&mut g, &files, seg) else {
+        return u;
+    };
+    let open = |base: &Path, format, id| {
+        FileReader::open(
+            &segment_path(base, seg),
+            format,
+            PollConfig::default(),
+            files.max_file_size,
+            false,
+            Some(id),
+        )
+    };
+    u.tx = open(&files.tx, H2G_FORMAT, tx_id)
+        .and_then(|mut r| r.committed())
+        .ok()
+        .flatten();
+    u.rx = open(&files.rx, G2H_FORMAT, rx_id)
+        .and_then(|r| r.file_len())
+        .ok();
+    u
+}
+
 pub fn load_session() -> Result<SessionState, String> {
     let home = sandbox::home_dir().map_err(|e| e.to_string())?;
     SessionState::load(&home)?.ok_or_else(|| match guard::last_stop(&home) {
@@ -1346,24 +1799,16 @@ pub fn status() -> Result<bool, String> {
     if st.mode.is_sandbox() {
         print_sandbox_options(&st.sandbox);
     }
-    let layout = st.layout();
-    let tx_used = FileReader::open(
-        &layout.tx_file(),
-        H2G_FORMAT,
-        PollConfig::default(),
-        st.max_file_size,
-        false,
-        Some(st.tx_id),
-    )
-    .and_then(|mut r| r.committed())
-    .ok()
-    .flatten();
-    let rx_used = fs::metadata(layout.rx_file()).map(|m| m.len()).ok();
+    let usage = transport_usage(&st, ChannelKind::Exec);
     let show = |v: Option<u64>| v.map(|n| format!("{n} B")).unwrap_or_else(|| "?".into());
     println!(
-        "transport: host->guest {}, guest->host {} (limit {} B each)",
-        show(tx_used),
-        show(rx_used),
+        "transport: segment {}, host->guest {}, guest->host {} (limit {} B each)",
+        usage
+            .segment
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "?".into()),
+        show(usage.tx),
+        show(usage.rx),
         st.max_file_size
     );
     let guard_ok = print_guard_status(&st);
