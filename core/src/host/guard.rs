@@ -134,7 +134,16 @@ fn scan_usage_bounded(dir: &Path, max_entries: u64, max_depth: usize) -> Result<
         let (bytes, streams) = match win::stream_sizes(path, budget) {
             Ok(v) => v,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(_) => (plain.unwrap_or(0), u32::from(plain.is_some())),
+            // Only a file system without streams falls back to the plain
+            // size; any other failure (access denied, I/O error) would hide
+            // what the streams hold, so the measure fails.
+            Err(e) if streams_unsupported(&e) => (plain.unwrap_or(0), u32::from(plain.is_some())),
+            Err(e) => {
+                return Err(format!(
+                    "cannot list the data streams of {}: {e}",
+                    path.display()
+                ));
+            }
         };
         u.bytes = u.bytes.saturating_add(bytes.max(plain.unwrap_or(0)));
         // The unnamed stream of a file is the entry itself.
@@ -196,6 +205,18 @@ fn scan_usage_bounded(dir: &Path, max_entries: u64, max_depth: usize) -> Result<
         }
     }
     Ok(u)
+}
+
+/// Errors of `FindFirstStreamW` meaning the file system cannot list
+/// streams at all (not NTFS-like), as opposed to failures on one item.
+fn streams_unsupported(e: &io::Error) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    matches!(
+        e.raw_os_error(),
+        Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)
+    )
 }
 
 fn is_reparse(md: &fs::Metadata) -> bool {
@@ -626,6 +647,18 @@ mod tests {
             retry_delay(Duration::from_secs(2), 3),
             Duration::from_secs(6)
         );
+    }
+
+    #[test]
+    fn only_unsupported_stream_listing_falls_back() {
+        for code in [1, 50, 87] {
+            assert!(streams_unsupported(&io::Error::from_raw_os_error(code)));
+        }
+        // Access denied, sharing violation, I/O device error.
+        for code in [5, 32, 1117] {
+            assert!(!streams_unsupported(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(!streams_unsupported(&io::Error::other("x")));
     }
 
     #[test]

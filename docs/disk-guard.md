@@ -47,8 +47,13 @@ Every interval, the guard:
 On the first violation it writes the reason to `<home>\guard-stop.txt` and
 stops the session like `stop` does: a `wsb.exe` session is stopped at once
 (`wsb stop`), the other modes ask the agent to exit (manual mode: the
-agent powers the sandbox off). Then the session files are removed. If the
-stop fails (for example `wsb.exe` errors), the session stays active: the
+agent powers the sandbox off). Then the session files are removed. The
+guard only removes them once the stop is confirmed: the sandbox is no
+longer listed by `wsb.exe`, the local agent exited, or, in manual mode,
+the agent acknowledged the power-off. A manual sandbox whose agent does not
+answer cannot be stopped by the guard: close the Windows Sandbox window,
+then run `wsb-toolkit stop`. If the stop fails or is not confirmed (for
+example `wsb.exe` errors), the session stays active: the
 guard keeps retrying, with pauses growing from 1 s to at most 30 s, until
 the session is stopped (by the guard or by someone else), and appends each
 failure to `guard-stop.txt`. The next CLI command that needs a session
@@ -94,6 +99,9 @@ A new `start` deletes `guard-stop.txt`. One guard at most runs per session
   miss them;
 - logical sizes are counted: a sparse file counts in full, which errs on
   the safe side;
+- only a file system that cannot list streams falls back to the plain file
+  size; any other failure to list the streams of an item (access denied,
+  I/O error) fails the measure, which stops the session;
 - the guard only reads metadata. It never opens file contents and never
   deletes anything itself: it stops the session through the same cleanup
   as `stop`, which removes `rx\` with its sub-folders only once the

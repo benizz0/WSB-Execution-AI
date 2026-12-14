@@ -812,7 +812,7 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
             ));
         }
         eprintln!("wsb-bridge: removing stale session {}", st.root.display());
-        if let Err(e) = teardown(&home, &st, false) {
+        if let Err(e) = teardown(&home, &st, false, false) {
             return Err(format!("cannot remove stale session: {e}"));
         }
     }
@@ -1061,7 +1061,7 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                 }
             }
             eprintln!("wsb-bridge: start failed, cleaning up");
-            if let Err(c) = teardown(&home, &state, false) {
+            if let Err(c) = teardown(&home, &state, false, false) {
                 eprintln!("wsb-bridge: cleanup incomplete: {c}");
             }
             Err(e)
@@ -1177,7 +1177,17 @@ const LOCAL_AGENT_EXIT_WAIT: Duration = Duration::from_secs(10);
 /// Stop the agent and the sandbox, then delete the session directory.
 /// Returns the quarantine folder that received what the sandbox left in
 /// `rx\` and could not be removed, if any.
-fn teardown(home: &Path, st: &SessionState, graceful: bool) -> Result<Option<PathBuf>, String> {
+/// Stop a session and remove its files. With `require_stopped` (the disk
+/// guard), nothing is removed and an error is returned unless the stop is
+/// confirmed: the sandbox is gone, the local agent exited, or the manual
+/// sandbox's agent acknowledged the power-off. The session then stays active
+/// and the caller retries.
+fn teardown(
+    home: &Path,
+    st: &SessionState,
+    graceful: bool,
+    require_stopped: bool,
+) -> Result<Option<PathBuf>, String> {
     if graceful && st.desktop.is_some() {
         let acked = HostChannel::open_kind(st.clone(), ChannelKind::Desktop, PollConfig::default())
             .and_then(|mut ch| shutdown_agent(&mut ch, Duration::from_secs(5)))
@@ -1226,6 +1236,13 @@ fn teardown(home: &Path, st: &SessionState, graceful: bool) -> Result<Option<Pat
         }
         SessionMode::Local => RxWriter::MaybeRunning,
     };
+    let confirmed = writer == RxWriter::Stopped || (st.mode == SessionMode::Manual && acked);
+    if require_stopped && !confirmed {
+        return Err(match st.mode {
+            SessionMode::Manual => "the manual sandbox did not confirm the power-off: close the Windows Sandbox window, then run `wsb-toolkit stop`".into(),
+            _ => "the stop of the sandbox or agent could not be confirmed".into(),
+        });
+    }
     let retry = if st.mode == SessionMode::Manual {
         120
     } else {
@@ -1248,14 +1265,16 @@ fn teardown(home: &Path, st: &SessionState, graceful: bool) -> Result<Option<Pat
     Ok(quarantined)
 }
 
-/// Stop a session and remove its files (used by the disk guard). Returns
-/// the quarantine folder of what could not be removed, if any.
+/// Stop a session and remove its files (used by the disk guard). Fails,
+/// leaving the session active, unless the stop is confirmed (see
+/// `teardown`). Returns the quarantine folder of what could not be removed,
+/// if any.
 pub(crate) fn stop_session(
     home: &Path,
     st: &SessionState,
     graceful: bool,
 ) -> Result<Option<PathBuf>, String> {
-    teardown(home, st, graceful)
+    teardown(home, st, graceful, true)
 }
 
 /// Send Shutdown and wait for its echo.
@@ -1280,7 +1299,7 @@ pub fn stop() -> Result<(), String> {
         Some(why) => format!("no active session (last {why})"),
         None => "no active session".into(),
     })?;
-    teardown(&home, &st, true)?;
+    teardown(&home, &st, true, false)?;
     println!("session stopped and cleaned up");
     Ok(())
 }
