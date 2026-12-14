@@ -9,6 +9,7 @@ use wsb_core::transport::PollConfig;
 
 use crate::guest::agent::{self, AgentConfig};
 use crate::guest::desktop::{self as desktop_agent, DesktopConfig};
+use crate::guest::staged;
 
 const USAGE: &str = r#"wsb-agent - guest agent of wsb-bridge (runs inside Windows Sandbox)
 
@@ -16,6 +17,8 @@ Started by the host (wsb-toolkit), not by hand.
 
   wsb-agent agent --tx FILE --rx FILE [--log FILE] [--poweroff-on-shutdown] ...
   wsb-agent desktop-agent --tx FILE --rx FILE [--log FILE] [--width N] [--detach] ...
+  wsb-agent check-staged --path FILE --size BYTES --sha256 HEX
+                                  check a file staged by `wsb-toolkit put`
   wsb-agent diag-guest --tx DIR --rx DIR
   wsb-agent bench-echo --in FILE --out FILE --poll-ms N
   wsb-agent --version
@@ -30,6 +33,7 @@ pub fn run(argv: Vec<String>) -> i32 {
     let r: Result<i32, String> = match cmd.as_str() {
         "agent" => cmd_agent(&mut a),
         "desktop-agent" => cmd_desktop_agent(&mut a),
+        "check-staged" => cmd_check_staged(&mut a),
         "diag-guest" => cmd_diag_guest(&mut a),
         "bench-echo" => cmd_bench_echo(&mut a),
         "help" | "--help" | "-h" => {
@@ -125,6 +129,25 @@ fn cmd_desktop_agent(a: &mut Args) -> Result<i32, String> {
         return Ok(0);
     }
     desktop_agent::run(cfg).map(|_| 0)
+}
+
+fn cmd_check_staged(a: &mut Args) -> Result<i32, String> {
+    let (mut path, mut size, mut sha) = (None, None, None);
+    while let Some(f) = a.next() {
+        match f.as_str() {
+            "--path" => path = Some(PathBuf::from(a.value(&f)?)),
+            "--size" => size = Some(a.num::<u64>(&f)?),
+            "--sha256" => sha = Some(a.value(&f)?),
+            other => return Err(format!("check-staged: unknown option {other}")),
+        }
+    }
+    let line = staged::check(
+        &path.ok_or("check-staged: --path is required")?,
+        size.ok_or("check-staged: --size is required")?,
+        &sha.ok_or("check-staged: --sha256 is required")?,
+    )?;
+    println!("{line}");
+    Ok(0)
 }
 
 fn cmd_diag_guest(a: &mut Args) -> Result<i32, String> {
