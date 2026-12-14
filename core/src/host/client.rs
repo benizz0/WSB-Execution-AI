@@ -1991,7 +1991,8 @@ pub struct PutOptions {
     pub max_size: u64,
 }
 
-/// Most output kept from `check-staged` (one short line expected).
+/// Most output kept from the agent helper commands (`check-staged`,
+/// `export-file`: one short line expected).
 const CHECK_OUTPUT_LIMIT: usize = 4096;
 
 /// Time allowed to the guest check: a minute plus 20 MiB/s of hashing.
@@ -2000,30 +2001,30 @@ fn check_timeout_ms(size: u64) -> u32 {
     u32::try_from(secs.saturating_mul(1000)).unwrap_or(u32::MAX)
 }
 
-/// Announce a staged file to the agent: run `wsb-agent check-staged` in the
-/// sandbox, which opens the file once, by its announced name, and checks
-/// its size and hash. Succeeds only on exit code 0 with the expected line.
-fn check_staged(st: &SessionState, staged: &Staged, reader_path: &str) -> Result<(), String> {
-    let program = if st.mode.is_sandbox() {
+/// Path of the agent executable as the agent host sees it.
+fn agent_program(st: &SessionState) -> String {
+    if st.mode.is_sandbox() {
         GUEST_AGENT_EXE.to_string()
     } else {
         st.layout().agent_exe().to_string_lossy().into_owned()
-    };
-    let sha = crate::sha256::to_hex(&staged.sha256);
+    }
+}
+
+/// Run one `wsb-agent` helper command (`args` after the executable) through
+/// the exec channel and return its standard output, kept up to
+/// [`CHECK_OUTPUT_LIMIT`]. Fails unless it exits with code 0; `what` says
+/// what the sandbox failed to do.
+fn run_agent_helper(
+    st: &SessionState,
+    args: Vec<String>,
+    timeout_ms: u32,
+    what: &str,
+) -> Result<String, String> {
     let request = ExecRequest {
         mode: crate::protocol::ExecMode::Direct,
-        timeout_ms: check_timeout_ms(staged.size),
+        timeout_ms,
         cwd: None,
-        args: vec![
-            program,
-            "check-staged".into(),
-            "--path".into(),
-            reader_path.to_string(),
-            "--size".into(),
-            staged.size.to_string(),
-            "--sha256".into(),
-            sha.clone(),
-        ],
+        args: std::iter::once(agent_program(st)).chain(args).collect(),
     };
     let mut ch = HostChannel::open(st.clone(), PollConfig::default())?;
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -2045,21 +2046,46 @@ fn check_staged(st: &SessionState, staged: &Staged, reader_path: &str) -> Result
         },
         &mut on_output,
     )
-    .map_err(|e| format!("check in the sandbox: {e}"))?;
-    let expected = format!("ok {} {sha}", staged.size);
-    if status.reason == ExitReason::Exited
-        && status.code == 0
-        && String::from_utf8_lossy(&out).trim_end() == expected
-    {
-        return Ok(());
+    .map_err(|e| format!("{what} in the sandbox: {e}"))?;
+    if status.reason == ExitReason::Exited && status.code == 0 {
+        return Ok(String::from_utf8_lossy(&out).into_owned());
     }
     // Sandbox output: shown neutralized, never interpreted.
     let why = String::from_utf8_lossy(if err.is_empty() { &out } else { &err }).into_owned();
     Err(format!(
-        "the sandbox could not verify the staged file ({:?}, code {}): {}",
+        "the sandbox could not {what} ({:?}, code {}): {}",
         status.reason,
         status.code,
         sanitize_line(why.trim())
+    ))
+}
+
+/// Announce a staged file to the agent: run `wsb-agent check-staged` in the
+/// sandbox, which opens the file once, by its announced name, and checks
+/// its size and hash. Succeeds only on exit code 0 with the expected line.
+fn check_staged(st: &SessionState, staged: &Staged, reader_path: &str) -> Result<(), String> {
+    let what = "verify the staged file";
+    let sha = crate::sha256::to_hex(&staged.sha256);
+    let out = run_agent_helper(
+        st,
+        vec![
+            "check-staged".into(),
+            "--path".into(),
+            reader_path.to_string(),
+            "--size".into(),
+            staged.size.to_string(),
+            "--sha256".into(),
+            sha.clone(),
+        ],
+        check_timeout_ms(staged.size),
+        what,
+    )?;
+    if out.trim_end() == format!("ok {} {sha}", staged.size) {
+        return Ok(());
+    }
+    Err(format!(
+        "the sandbox could not {what}: unexpected answer {}",
+        sanitize_line(out.trim())
     ))
 }
 
