@@ -12,7 +12,7 @@ use wsb_core::host::client::{
 };
 use wsb_core::host::desktop::{Reply, request};
 use wsb_core::host::sandbox::{SandboxOptions, SessionLayout};
-use wsb_core::protocol::desktop::{DesktopRequest, ImageFormat, MouseButton};
+use wsb_core::protocol::desktop::{DesktopRequest, ImageFormat, MouseButton, SHOTS_DIR};
 use wsb_core::protocol::{
     DEFAULT_MAX_PAYLOAD, ErrorPayload, Frame, Hello, MAX_SUPPORTED_VERSION, MIN_SUPPORTED_VERSION,
     MessageType, SESSION_STREAM, write_frame,
@@ -48,18 +48,23 @@ impl Drop for Agent {
 }
 
 fn start_agent(name: &str, width: u32) -> Agent {
+    start_agent_with(name, width, MAX_FILE)
+}
+
+/// Agent whose transport files hold `max_file` bytes.
+fn start_agent_with(name: &str, width: u32, max_file: u64) -> Agent {
     let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("dt-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("sessions")).unwrap();
     let layout = SessionLayout::create(&home, "d").unwrap();
-    let tx_id = create_transport_file(&layout.desktop_tx_file(), H2G_FORMAT, MAX_FILE).unwrap();
-    let rx_id = create_transport_file(&layout.desktop_rx_file(), G2H_FORMAT, MAX_FILE).unwrap();
+    let tx_id = create_transport_file(&layout.desktop_tx_file(), H2G_FORMAT, max_file).unwrap();
+    let rx_id = create_transport_file(&layout.desktop_rx_file(), G2H_FORMAT, max_file).unwrap();
     std::fs::write(layout.desktop_lock_file(), [0u8; 16]).unwrap();
     let mut w = FileWriter::open(
         &layout.desktop_tx_file(),
         H2G_FORMAT,
-        MAX_FILE,
+        max_file,
         false,
         true,
         Some(tx_id),
@@ -88,7 +93,7 @@ fn start_agent(name: &str, width: u32) -> Agent {
         .arg("--log")
         .arg(layout.desktop_log())
         .args(["--width", &width.to_string()])
-        .args(["--max-file-size", &MAX_FILE.to_string()])
+        .args(["--max-file-size", &max_file.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -104,7 +109,7 @@ fn start_agent(name: &str, width: u32) -> Agent {
         root: layout.root.clone(),
         tx_id: dummy,
         rx_id: dummy,
-        max_file_size: MAX_FILE,
+        max_file_size: max_file,
         max_payload: DEFAULT_MAX_PAYLOAD,
         agent_pid: 0,
         agent_info: String::new(),
@@ -113,7 +118,7 @@ fn start_agent(name: &str, width: u32) -> Agent {
         desktop: Some(DesktopState {
             tx_id,
             rx_id,
-            max_file_size: MAX_FILE,
+            max_file_size: max_file,
             width,
             agent_pid: 0,
             agent_info: String::new(),
@@ -124,6 +129,16 @@ fn start_agent(name: &str, width: u32) -> Agent {
         .expect("desktop agent handshake");
     assert!(h.info.contains("role=desktop"), "{}", h.info);
     Agent { child, state }
+}
+
+/// Files left in the session's `rx\shots\` folder.
+fn shots_left(a: &Agent) -> Vec<String> {
+    match std::fs::read_dir(a.state.layout().rx_dir().join(SHOTS_DIR)) {
+        Ok(d) => d
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 fn channel(a: &Agent) -> HostChannel {
@@ -180,10 +195,57 @@ fn info_screenshot_and_windows() {
         }
     }
 
+    assert!(shots_left(&a).is_empty(), "{:?}", shots_left(&a));
+
     match request(&mut ch, &DesktopRequest::Windows) {
         Ok(r) => assert!(!text(r).is_empty()),
         Err(e) => assert!(e.contains("input desktop"), "{e}"),
     }
+}
+
+/// Screenshots no longer go through the transport file: with a 1 MiB
+/// desktop transport, which held about 3 PNG screenshots of this size
+/// before (#5), take many more, and nothing piles up in `rx\shots\`.
+#[test]
+fn more_screenshots_than_the_transport_file_holds() {
+    const SMALL: u64 = 1024 * 1024;
+    let a = start_agent_with("many", 640, SMALL);
+    let mut ch = channel(&a);
+    let req = DesktopRequest::Screenshot {
+        format: ImageFormat::Png,
+        quality: 80,
+    };
+    let mut total = 0u64;
+    let mut n = 0;
+    while total < 4 * SMALL && n < 200 {
+        match request(&mut ch, &req) {
+            Ok(Reply::Image(i, data)) => {
+                assert_eq!(i.data_len as usize, data.len());
+                assert!(ImageFormat::Png.matches(&data));
+                total += data.len() as u64;
+                n += 1;
+            }
+            Ok(Reply::Text(t)) => panic!("unexpected text {t}"),
+            Err(e) if e.contains("input desktop") => {
+                eprintln!("screenshots skipped: {e}");
+                return;
+            }
+            Err(e) => panic!("screenshot {n} failed: {e}"),
+        }
+    }
+    eprintln!("{n} PNG screenshots, {total} bytes through a {SMALL}-byte transport");
+    assert!(
+        total >= 4 * SMALL,
+        "screenshots too small to pass the limit"
+    );
+    let used = std::fs::metadata(a.state.layout().desktop_rx_file())
+        .unwrap()
+        .len();
+    assert!(used <= SMALL + 64 * 1024, "transport file grew to {used}");
+    assert!(shots_left(&a).is_empty(), "{:?}", shots_left(&a));
+    // Still answering.
+    let info = text(request(&mut ch, &DesktopRequest::Info).unwrap());
+    assert!(info.contains("logical: "));
 }
 
 #[test]

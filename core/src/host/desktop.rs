@@ -348,9 +348,11 @@ pub fn request(ch: &mut HostChannel, req: &DesktopRequest) -> Result<Reply, Stri
 /// - its content must have the announced SHA-256 and the signature of the
 ///   announced format.
 ///
-/// The file is then deleted through the same handle (never by path, never
-/// recursively), whether the checks passed or not: a rejected file does not
-/// stay in `rx\` either. Nothing else in `shots` is ever opened.
+/// Once opened, the file is deleted through the same handle (never by path,
+/// never recursively), whether the checks passed or not: a rejected file
+/// does not stay in `rx\` either. A folder or link under the announced name
+/// cannot be opened as a file and is left to the session cleanup. Nothing
+/// else in `shots` is ever opened.
 pub fn take_image_file(shots: &Path, file: &ImageFile) -> Result<Vec<u8>, String> {
     let info = &file.info;
     check_image_file_name(&file.name, info.format)?;
@@ -647,5 +649,209 @@ pub fn print_status(st: &SessionState) -> bool {
             println!("desktop: FAILED ({e})");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::desktop::{IMAGE_ID_LEN, image_file_name};
+    use std::process::Command;
+
+    const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("wsbb-shots-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn png(len: usize) -> Vec<u8> {
+        let mut d = PNG_SIG.to_vec();
+        d.extend((0..len - PNG_SIG.len()).map(|i| (i * 31) as u8));
+        d
+    }
+
+    /// Announce `data` under the name made from `id`, as the agent does.
+    fn announce(id: u8, data: &[u8]) -> ImageFile {
+        ImageFile {
+            info: ImageInfo {
+                format: ImageFormat::Png,
+                width: 10,
+                height: 10,
+                screen_width: 10,
+                screen_height: 10,
+                data_len: data.len() as u32,
+            },
+            name: image_file_name(&[id; IMAGE_ID_LEN], ImageFormat::Png),
+            sha256: crate::sha256::digest(data),
+        }
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let ok = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J failed");
+    }
+
+    #[test]
+    fn valid_file_is_read_and_removed() {
+        let d = tmp("valid");
+        let data = png(5000);
+        let f = announce(1, &data);
+        fs::write(d.join(&f.name), &data).unwrap();
+        fs::write(d.join("other.png"), b"untouched").unwrap();
+        assert_eq!(take_image_file(&d, &f).unwrap(), data);
+        assert!(!d.join(&f.name).exists(), "the file must be removed");
+        assert!(d.join("other.png").exists(), "only the announced name");
+        // Announced once, read once: a second take finds nothing.
+        assert!(take_image_file(&d, &f).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn read_only_file_is_removed() {
+        let d = tmp("readonly");
+        let data = png(100);
+        let f = announce(2, &data);
+        let p = d.join(&f.name);
+        fs::write(&p, &data).unwrap();
+        let mut perm = fs::metadata(&p).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&p, perm).unwrap();
+        assert_eq!(take_image_file(&d, &f).unwrap(), data);
+        assert!(!p.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mismatches_are_rejected_and_the_file_removed() {
+        let d = tmp("mismatch");
+        let data = png(1000);
+        let cases: Vec<(&str, Box<dyn Fn(&mut ImageFile, &mut Vec<u8>)>)> = vec![
+            ("size", Box::new(|f, _| f.info.data_len += 1)),
+            ("hash", Box::new(|f, _| f.sha256[0] ^= 1)),
+            (
+                "signature",
+                Box::new(|f, d| {
+                    d[0] = b'X';
+                    f.sha256 = crate::sha256::digest(d);
+                }),
+            ),
+            ("content", Box::new(|_, d| d[500] ^= 0xff)),
+        ];
+        for (i, (what, change)) in cases.into_iter().enumerate() {
+            let mut f = announce(0x10 + i as u8, &data);
+            let mut written = data.clone();
+            change(&mut f, &mut written);
+            fs::write(d.join(&f.name), &written).unwrap();
+            assert!(take_image_file(&d, &f).is_err(), "{what} accepted");
+            assert!(!d.join(&f.name).exists(), "{what}: file left");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn oversized_announce_is_refused_before_opening() {
+        let d = tmp("oversized");
+        let data = png(100);
+        let mut f = announce(3, &data);
+        fs::write(d.join(&f.name), &data).unwrap();
+        f.info.data_len = MAX_IMAGE_BYTES + 1;
+        assert!(take_image_file(&d, &f).is_err());
+        assert!(d.join(&f.name).exists(), "not opened, not removed");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn bad_names_are_never_opened() {
+        let d = tmp("names");
+        let data = png(100);
+        let target = d.join("victim.png");
+        fs::write(&target, &data).unwrap();
+        for name in [
+            "victim.png",
+            "..\\victim.png",
+            "sub\\victim.png",
+            "C:victim.png",
+            &format!("{}.png:x", "ab".repeat(IMAGE_ID_LEN)),
+        ] {
+            let mut f = announce(4, &data);
+            f.name = name.into();
+            assert!(take_image_file(&d, &f).is_err(), "{name:?} accepted");
+        }
+        assert!(target.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shots_folder_must_be_a_plain_directory() {
+        let d = tmp("dirjunction");
+        let outside = tmp("dirjunction-target");
+        let data = png(100);
+        let f = announce(5, &data);
+        fs::write(outside.join(&f.name), &data).unwrap();
+        let shots = d.join("shots");
+        junction(&shots, &outside);
+        let e = take_image_file(&shots, &f).unwrap_err();
+        assert!(e.contains("not a plain directory"), "{e}");
+        assert!(outside.join(&f.name).exists(), "junction target touched");
+        fs::remove_dir(&shots).unwrap(); // the junction only
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn announced_name_that_is_a_link_or_folder_is_refused() {
+        let d = tmp("filejunction");
+        let outside = tmp("filejunction-target");
+        let data = png(100);
+        fs::write(outside.join("keep.bin"), b"keep").unwrap();
+        // A junction under the announced name: a directory, so it cannot
+        // even be opened as a file; the target is never entered.
+        let f = announce(6, &data);
+        junction(&d.join(&f.name), &outside);
+        assert!(take_image_file(&d, &f).is_err());
+        assert!(outside.join("keep.bin").exists());
+        // A plain folder under the announced name.
+        let g = announce(7, &data);
+        fs::create_dir(d.join(&g.name)).unwrap();
+        fs::write(d.join(&g.name).join("inner"), b"x").unwrap();
+        assert!(take_image_file(&d, &g).is_err());
+        assert!(d.join(&g.name).join("inner").exists(), "no recursion");
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn hard_link_is_refused() {
+        let d = tmp("hardlink");
+        let data = png(100);
+        let other = d.join("elsewhere.bin");
+        fs::write(&other, &data).unwrap();
+        let f = announce(8, &data);
+        fs::hard_link(&other, d.join(&f.name)).unwrap();
+        let e = take_image_file(&d, &f).unwrap_err();
+        assert!(e.contains("hard links"), "{e}");
+        assert!(other.exists(), "the other name stays");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn missing_file_fails_after_the_open_timeout() {
+        let d = tmp("missing");
+        let data = png(100);
+        let f = announce(9, &data);
+        let t = Instant::now();
+        assert!(take_image_file(&d, &f).is_err());
+        assert!(t.elapsed() >= IMAGE_OPEN_TIMEOUT);
+        let _ = fs::remove_dir_all(&d);
     }
 }
