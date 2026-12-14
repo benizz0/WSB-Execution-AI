@@ -567,3 +567,93 @@ fn sandbox_options_are_refused_in_local_mode() {
     }
     assert!(!home.join("session.state").exists());
 }
+
+fn put(s: &Session, args: &[&str]) -> Output {
+    let child = cmd(&s.home)
+        .arg("put")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_output(child, Duration::from_secs(60))
+}
+
+fn put_field(o: &Output, key: &str) -> String {
+    text(&o.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .unwrap_or_else(|| panic!("no {key:?} in {}", text(&o.stdout)))
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn put_stages_and_verifies_files() {
+    let s = Session::start("put", &[]);
+    let staging = s.root.join("staging");
+    let transfers = || std::fs::read_dir(&staging).unwrap().count();
+    let src = s.home.join("input.txt");
+    std::fs::write(&src, b"hello from the host\r\n").unwrap();
+
+    let o = put(&s, &[src.to_str().unwrap()]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let path = PathBuf::from(put_field(&o, "path:"));
+    // The local agent reads the host path: one new transfer folder.
+    assert!(path.starts_with(&staging), "{}", path.display());
+    assert_eq!(path.file_name().unwrap(), "input.txt");
+    assert_eq!(put_field(&o, "size:"), "21");
+    let sha = put_field(&o, "sha256:");
+    assert_eq!(
+        sha,
+        "15376beea05a799694f1feed97766b17916995fd85b8faacf25d137edb8b9395"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello from the host\r\n");
+    let shown = s.exec(&["type", path.to_str().unwrap()]);
+    assert_eq!(text(&shown.stdout).trim_end(), "hello from the host");
+
+    // Another name, another transfer folder: names are never reused.
+    let o = put(&s, &[src.to_str().unwrap(), "renamed.txt"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let renamed = PathBuf::from(put_field(&o, "path:"));
+    assert_eq!(renamed.file_name().unwrap(), "renamed.txt");
+    assert_ne!(renamed.parent(), path.parent());
+    assert_eq!(transfers(), 2);
+
+    // Refusals leave nothing in the staging folder.
+    for args in [
+        vec![src.to_str().unwrap(), r"a\b"],
+        vec![src.to_str().unwrap(), "NUL.txt"],
+        vec!["--max-size", "20", src.to_str().unwrap()],
+        vec![s.home.join("missing").to_str().unwrap()],
+        vec![s.home.to_str().unwrap(), "dir"],
+    ] {
+        let o = put(&s, &args);
+        assert_eq!(code(&o), 1, "{args:?} accepted: {}", text(&o.stdout));
+        assert!(!text(&o.stderr).is_empty());
+    }
+    assert_eq!(transfers(), 2);
+
+    // The guest check refuses a wrong size or hash.
+    let agent = s.root.join("agent").join("wsb-agent.exe");
+    let check = |size: &str, hash: &str| {
+        code(&s.exec(&[
+            "--direct",
+            agent.to_str().unwrap(),
+            "check-staged",
+            "--path",
+            path.to_str().unwrap(),
+            "--size",
+            size,
+            "--sha256",
+            hash,
+        ]))
+    };
+    assert_eq!(check("21", &sha), 0);
+    assert_ne!(check("20", &sha), 0);
+    assert_ne!(check("21", &"0".repeat(64)), 0);
+
+    let o = s.stop();
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(!s.root.exists(), "session dir still present");
+}
