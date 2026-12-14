@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod desktop;
+pub mod export;
 pub mod process;
 pub mod staged;
 

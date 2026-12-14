@@ -1,5 +1,5 @@
 //! Host side: session state, channel to the agent and the CLI commands
-//! (`start`, `status`, `exec`, `put`, `stop`).
+//! (`start`, `status`, `exec`, `put`, `get`, `stop`).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
@@ -17,9 +17,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::guard::{self, GuardLimits};
+use super::retrieve::{self, GetLimits};
 use super::sandbox::{
-    self, GUEST_AGENT_EXE, GUEST_RX_DIR, GUEST_STAGING_DIR, GUEST_TX_DIR, ReadOnlyMap, RxWriter,
-    SandboxOptions, SessionLayout,
+    self, GUEST_AGENT_EXE, GUEST_OUT_DIR, GUEST_RX_DIR, GUEST_STAGING_DIR, GUEST_TX_DIR,
+    ReadOnlyMap, RxWriter, SandboxOptions, SessionLayout,
 };
 use super::staging::{self, PutLimits, Staged};
 use crate::protocol::{
@@ -1991,7 +1992,8 @@ pub struct PutOptions {
     pub max_size: u64,
 }
 
-/// Most output kept from `check-staged` (one short line expected).
+/// Most output kept from the agent helper commands (`check-staged`,
+/// `export-file`: one short line expected).
 const CHECK_OUTPUT_LIMIT: usize = 4096;
 
 /// Time allowed to the guest check: a minute plus 20 MiB/s of hashing.
@@ -2000,30 +2002,30 @@ fn check_timeout_ms(size: u64) -> u32 {
     u32::try_from(secs.saturating_mul(1000)).unwrap_or(u32::MAX)
 }
 
-/// Announce a staged file to the agent: run `wsb-agent check-staged` in the
-/// sandbox, which opens the file once, by its announced name, and checks
-/// its size and hash. Succeeds only on exit code 0 with the expected line.
-fn check_staged(st: &SessionState, staged: &Staged, reader_path: &str) -> Result<(), String> {
-    let program = if st.mode.is_sandbox() {
+/// Path of the agent executable as the agent host sees it.
+fn agent_program(st: &SessionState) -> String {
+    if st.mode.is_sandbox() {
         GUEST_AGENT_EXE.to_string()
     } else {
         st.layout().agent_exe().to_string_lossy().into_owned()
-    };
-    let sha = crate::sha256::to_hex(&staged.sha256);
+    }
+}
+
+/// Run one `wsb-agent` helper command (`args` after the executable) through
+/// the exec channel and return its standard output, kept up to
+/// [`CHECK_OUTPUT_LIMIT`]. Fails unless it exits with code 0; `what` says
+/// what the sandbox failed to do.
+fn run_agent_helper(
+    st: &SessionState,
+    args: Vec<String>,
+    timeout_ms: u32,
+    what: &str,
+) -> Result<String, String> {
     let request = ExecRequest {
         mode: crate::protocol::ExecMode::Direct,
-        timeout_ms: check_timeout_ms(staged.size),
+        timeout_ms,
         cwd: None,
-        args: vec![
-            program,
-            "check-staged".into(),
-            "--path".into(),
-            reader_path.to_string(),
-            "--size".into(),
-            staged.size.to_string(),
-            "--sha256".into(),
-            sha.clone(),
-        ],
+        args: std::iter::once(agent_program(st)).chain(args).collect(),
     };
     let mut ch = HostChannel::open(st.clone(), PollConfig::default())?;
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -2045,21 +2047,46 @@ fn check_staged(st: &SessionState, staged: &Staged, reader_path: &str) -> Result
         },
         &mut on_output,
     )
-    .map_err(|e| format!("check in the sandbox: {e}"))?;
-    let expected = format!("ok {} {sha}", staged.size);
-    if status.reason == ExitReason::Exited
-        && status.code == 0
-        && String::from_utf8_lossy(&out).trim_end() == expected
-    {
-        return Ok(());
+    .map_err(|e| format!("{what} in the sandbox: {e}"))?;
+    if status.reason == ExitReason::Exited && status.code == 0 {
+        return Ok(String::from_utf8_lossy(&out).into_owned());
     }
     // Sandbox output: shown neutralized, never interpreted.
     let why = String::from_utf8_lossy(if err.is_empty() { &out } else { &err }).into_owned();
     Err(format!(
-        "the sandbox could not verify the staged file ({:?}, code {}): {}",
+        "the sandbox could not {what} ({:?}, code {}): {}",
         status.reason,
         status.code,
         sanitize_line(why.trim())
+    ))
+}
+
+/// Announce a staged file to the agent: run `wsb-agent check-staged` in the
+/// sandbox, which opens the file once, by its announced name, and checks
+/// its size and hash. Succeeds only on exit code 0 with the expected line.
+fn check_staged(st: &SessionState, staged: &Staged, reader_path: &str) -> Result<(), String> {
+    let what = "verify the staged file";
+    let sha = crate::sha256::to_hex(&staged.sha256);
+    let out = run_agent_helper(
+        st,
+        vec![
+            "check-staged".into(),
+            "--path".into(),
+            reader_path.to_string(),
+            "--size".into(),
+            staged.size.to_string(),
+            "--sha256".into(),
+            sha.clone(),
+        ],
+        check_timeout_ms(staged.size),
+        what,
+    )?;
+    if out.trim_end() == format!("ok {} {sha}", staged.size) {
+        return Ok(());
+    }
+    Err(format!(
+        "the sandbox could not {what}: unexpected answer {}",
+        sanitize_line(out.trim())
     ))
 }
 
@@ -2095,6 +2122,105 @@ pub fn put(opts: PutOptions) -> Result<(), String> {
     println!("path: {reader_path}");
     println!("size: {}", staged.size);
     println!("sha256: {}", crate::sha256::to_hex(&staged.sha256));
+    Ok(())
+}
+
+/// `get` command options.
+#[derive(Debug, Clone)]
+pub struct GetOptions {
+    /// File inside the sandbox (in local mode: a host path read by the
+    /// local agent).
+    pub guest_path: String,
+    /// Host folder to move the file to, named by the host caller; `None`
+    /// keeps it in the quarantine folder.
+    pub host_dir: Option<PathBuf>,
+    /// Largest accepted file.
+    pub max_size: u64,
+}
+
+/// `get` command: have the agent copy a sandbox file into `rx\out`, check
+/// it on the host and copy it into the quarantine folder of the session
+/// (`<home>\quarantine\<session>-get`), then move it to `host_dir` if one
+/// is given. Prints the host path, the size and the SHA-256. The file is
+/// never opened or run by the host.
+pub fn get(opts: GetOptions) -> Result<(), String> {
+    let st = load_session()?;
+    let name = retrieve::guest_file_name(&opts.guest_path)?;
+    if let Some(dir) = &opts.host_dir {
+        // Checked before the transfer, again when the file is moved.
+        if !dir.is_dir() {
+            return Err(format!("{}: not a folder", dir.display()));
+        }
+    }
+    let home = sandbox::home_dir().map_err(|e| e.to_string())?;
+    let layout = st.layout();
+    let session = layout
+        .root
+        .file_name()
+        .ok_or("the session folder has no name")?
+        .to_string_lossy()
+        .into_owned();
+    let quarantine = home
+        .join(sandbox::QUARANTINE_DIR)
+        .join(format!("{session}-get"));
+    let limits = GetLimits {
+        max_size: opts.max_size,
+        min_free_space: st
+            .guard
+            .map(|g| g.limits.min_free_space)
+            .unwrap_or_else(|| GuardLimits::default().min_free_space),
+    };
+    let transfer = retrieve::new_transfer_id();
+    // The local test agent runs on the host: it writes the host path.
+    let out_arg = if st.mode.is_sandbox() {
+        format!(r"{GUEST_OUT_DIR}\{transfer}")
+    } else {
+        layout
+            .out_dir()
+            .join(&transfer)
+            .to_string_lossy()
+            .into_owned()
+    };
+    win::install_ctrl_c_handler();
+    let what = "export the file";
+    let answer = run_agent_helper(
+        &st,
+        vec![
+            "export-file".into(),
+            "--path".into(),
+            opts.guest_path.clone(),
+            "--out".into(),
+            out_arg,
+            "--name".into(),
+            name.clone(),
+            "--max-size".into(),
+            opts.max_size.to_string(),
+        ],
+        check_timeout_ms(opts.max_size),
+        what,
+    )?;
+    let announced = retrieve::parse_announce(&answer).map_err(|e| {
+        format!(
+            "the sandbox could not {what}: {e}: {}",
+            sanitize_line(answer.trim())
+        )
+    })?;
+    let received = retrieve::take_into_quarantine(
+        &layout.out_dir(),
+        &transfer,
+        &name,
+        &announced,
+        &quarantine,
+        limits,
+    )
+    .map_err(|e| format!("received file refused: {e}"))?;
+    let path = match &opts.host_dir {
+        Some(dir) => retrieve::release(&received, dir)?,
+        None => received.path,
+    };
+    println!("path: {}", path.display());
+    println!("size: {}", received.size);
+    println!("sha256: {}", crate::sha256::to_hex(&received.sha256));
     Ok(())
 }
 

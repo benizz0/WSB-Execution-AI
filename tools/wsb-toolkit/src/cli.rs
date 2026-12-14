@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use wsb_core::args::{Args, check_payload, list};
 use wsb_core::diagnostics::{benchmark, fsprobe};
-use wsb_core::host::client::PutOptions;
 use wsb_core::host::client::{self, ExecCliOptions, SessionMode, StartOptions};
-use wsb_core::host::{desktop, guard, staging};
+use wsb_core::host::client::{GetOptions, PutOptions};
+use wsb_core::host::{desktop, guard, retrieve, staging};
 use wsb_core::protocol::desktop::{DesktopRequest, ImageFormat, MouseButton, parse_key_combo};
 use wsb_core::protocol::{ExecMode, ExecRequest};
 use wsb_core::transport::PollConfig;
@@ -51,6 +51,13 @@ HOST COMMANDS
                                       and check it there; prints that path, the size and SHA-256.
                                       NAME (default: the file name) is one plain file name
       --max-size BYTES                refuse a larger file (default 1073741824)
+  wsb-toolkit get [options] GUEST_FILE [HOST_DIR]
+                                      bring a sandbox file back: the host checks it and copies it
+                                      into <home>\quarantine\<session>-get\<transfer>\, marked as
+                                      Internet content, and never opens or runs it; with HOST_DIR
+                                      it is moved there instead (never replacing a file).
+                                      Prints the host path, the size and SHA-256
+      --max-size BYTES                refuse a larger file (default 1073741824)
   wsb-toolkit benchmark [options]      measure the transport through the running session
       --intervals 1,5,10,25,50,100    polling intervals (ms)
       --sizes 1,64,256,1024,4096,65536,1048576
@@ -91,6 +98,7 @@ pub fn run(argv: Vec<String>) -> i32 {
         "status" => client::status().map(|ok| if ok { 0 } else { 1 }),
         "exec" => cmd_exec(&mut a),
         "put" => cmd_put(&mut a),
+        "get" => cmd_get(&mut a),
         "stop" => client::stop().map(|_| 0),
         "benchmark" => cmd_benchmark(&mut a),
         "desktop" => cmd_desktop(&mut a),
@@ -267,6 +275,31 @@ fn cmd_put(a: &mut Args) -> Result<i32, String> {
     client::put(PutOptions {
         source,
         name,
+        max_size,
+    })
+    .map(|_| 0)
+}
+
+fn cmd_get(a: &mut Args) -> Result<i32, String> {
+    let mut max_size = retrieve::DEFAULT_MAX_GET_SIZE;
+    let mut pos = Vec::new();
+    while let Some(f) = a.next() {
+        match f.as_str() {
+            "--max-size" => max_size = a.num(&f)?,
+            "--" => pos.extend(a.rest()),
+            o if o.starts_with("--") => return Err(format!("get: unknown option {o}")),
+            _ => pos.push(f),
+        }
+    }
+    let mut pos = pos.into_iter();
+    let guest_path = pos.next().ok_or("get: missing GUEST_FILE")?;
+    let host_dir = pos.next().map(PathBuf::from);
+    if pos.next().is_some() {
+        return Err("get: too many arguments (GUEST_FILE [HOST_DIR])".into());
+    }
+    client::get(GetOptions {
+        guest_path,
+        host_dir,
         max_size,
     })
     .map(|_| 0)
