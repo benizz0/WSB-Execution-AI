@@ -1,0 +1,25 @@
+# display.ps1 reference output
+# date: 2026-12-14
+# commit: 373bf72
+# build: wsb-toolkit 0.2.0 (build 0.2.0-aad066fa24cacb5d)
+# host: Windows 11 Pro 26H2, build 26300.10251
+# shell: Windows PowerShell 5.1.26100.10248
+# duration: 27.6 s, script exit code: 0
+# counted lines: PASS 10, FAIL 0
+
+=== [PASS] start --desktop exit=0 (12.4 s)
+=== [PASS] show the Windows Sandbox window exit=0
+=== pass 1
+=== [INFO] host monitor: \\.\DISPLAY1 1920x1200 at 3440,247, 96 dpi (100 %)
+=== [INFO] host monitor: \\.\DISPLAY2 3440x1440 at 0,0, 96 dpi (100 %), primary
+=== [INFO] Windows Sandbox window 2752x1152 at 343,143, window dpi 96, on \\.\DISPLAY2 3440x1440 at 0,0, 96 dpi (100 %), primary
+=== [INFO] sandbox display mode 2736x1111, applied DPI 96 (exit=0)
+=== [PASS] desktop info screen 2736x1111, logical 1280x520
+=== [PASS] agent screen size equals the sandbox display mode agent 2736x1111, display mode 2736x1111
+=== [PASS] screenshot has the logical size png 1280x520, logical 1280x520
+=== [PASS] cursor moved to 640,260 exit=0, cursor 640,260
+=== [PASS] cursor moved to 1279,519 exit=0, cursor 1279,519
+=== [PASS] cursor moved to 0,0 exit=0, cursor 0,0
+=== [PASS] point 1280,0 just outside the screen is refused exit=1
+=== [PASS] stop exit=0
+=== 0 failure(s)

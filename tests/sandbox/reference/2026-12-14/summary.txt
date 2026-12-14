@@ -1,0 +1,8 @@
+acceptance  PASS  15  FAIL   0  exit 0  46,9 s
+robustness  PASS   2  FAIL   0  exit 1  165,5 s
+desktop     PASS  26  FAIL   0  exit 0  38,9 s
+put         PASS  21  FAIL   0  exit 0  47,7 s
+get         PASS  29  FAIL   0  exit 0  46,4 s
+rotation    PASS  11  FAIL   0  exit 0  27,5 s
+desktop-limit PASS  13  FAIL   0  exit 0  650,2 s
+display     PASS  10  FAIL   0  exit 0  27,6 s
