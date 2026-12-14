@@ -9,7 +9,7 @@ use wsb_core::transport::PollConfig;
 
 use crate::guest::agent::{self, AgentConfig};
 use crate::guest::desktop::{self as desktop_agent, DesktopConfig};
-use crate::guest::staged;
+use crate::guest::{export, staged};
 
 const USAGE: &str = r#"wsb-agent - guest agent of wsb-bridge (runs inside Windows Sandbox)
 
@@ -19,6 +19,8 @@ Started by the host (wsb-toolkit), not by hand.
   wsb-agent desktop-agent --tx FILE --rx FILE [--log FILE] [--width N] [--detach] ...
   wsb-agent check-staged --path FILE --size BYTES --sha256 HEX
                                   check a file staged by `wsb-toolkit put`
+  wsb-agent export-file --path FILE --out DIR --name NAME --max-size BYTES
+                                  copy a file into DIR\NAME for `wsb-toolkit get`
   wsb-agent diag-guest --tx DIR --rx DIR
   wsb-agent bench-echo --in FILE --out FILE --poll-ms N
   wsb-agent --version
@@ -34,6 +36,7 @@ pub fn run(argv: Vec<String>) -> i32 {
         "agent" => cmd_agent(&mut a),
         "desktop-agent" => cmd_desktop_agent(&mut a),
         "check-staged" => cmd_check_staged(&mut a),
+        "export-file" => cmd_export_file(&mut a),
         "diag-guest" => cmd_diag_guest(&mut a),
         "bench-echo" => cmd_bench_echo(&mut a),
         "help" | "--help" | "-h" => {
@@ -145,6 +148,27 @@ fn cmd_check_staged(a: &mut Args) -> Result<i32, String> {
         &path.ok_or("check-staged: --path is required")?,
         size.ok_or("check-staged: --size is required")?,
         &sha.ok_or("check-staged: --sha256 is required")?,
+    )?;
+    println!("{line}");
+    Ok(0)
+}
+
+fn cmd_export_file(a: &mut Args) -> Result<i32, String> {
+    let (mut path, mut out, mut name, mut max_size) = (None, None, None, None);
+    while let Some(f) = a.next() {
+        match f.as_str() {
+            "--path" => path = Some(PathBuf::from(a.value(&f)?)),
+            "--out" => out = Some(PathBuf::from(a.value(&f)?)),
+            "--name" => name = Some(a.value(&f)?),
+            "--max-size" => max_size = Some(a.num::<u64>(&f)?),
+            other => return Err(format!("export-file: unknown option {other}")),
+        }
+    }
+    let line = export::export(
+        &path.ok_or("export-file: --path is required")?,
+        &out.ok_or("export-file: --out is required")?,
+        &name.ok_or("export-file: --name is required")?,
+        max_size.ok_or("export-file: --max-size is required")?,
     )?;
     println!("{line}");
     Ok(0)
