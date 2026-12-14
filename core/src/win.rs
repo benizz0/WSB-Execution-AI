@@ -781,3 +781,19 @@ impl Drop for DirWatch {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_end_of_file_completes_a_stream_listing() {
+        assert!(stream_listing_ended(&io::Error::from_raw_os_error(38)));
+        // Access denied, sharing violation, invalid handle, I/O device
+        // error, network name deleted: streams may remain unseen.
+        for code in [5, 6, 32, 64, 1117] {
+            assert!(!stream_listing_ended(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(!stream_listing_ended(&io::Error::other("x")));
+    }
+}
