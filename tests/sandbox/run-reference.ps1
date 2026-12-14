@@ -5,12 +5,20 @@
 # The user profile path is replaced by %USERPROFILE% in the outputs.
 #
 # Usage: .\tests\sandbox\run-reference.ps1 [-Exe path\to\wsb-toolkit.exe]
+#        [-Include desktop-limit,display,host-power,long-session]
 # Needs no active session. Each script starts and stops its own sessions.
 # desktop.ps1 drives the sandbox desktop: the Windows Sandbox window opens
 # on the host screen while it runs.
+# -Include adds the scenarios of issue #10, run after the default ones with
+# their default parameters. host-power.ps1 and display.ps1 (with -Passes)
+# wait for a person at the host, long-session.ps1 lasts hours: they are not
+# run by default. Output lines are shown as they come, so their prompts
+# can be read.
 param(
     [string]$Exe = "$PSScriptRoot\..\..\target\release\wsb-toolkit.exe",
-    [string]$Date = (Get-Date -Format 'yyyy-MM-dd')
+    [string]$Date = (Get-Date -Format 'yyyy-MM-dd'),
+    [ValidateSet('desktop-limit', 'display', 'host-power', 'long-session')]
+    [string[]]$Include = @()
 )
 $ErrorActionPreference = 'Stop'
 $Exe = (Resolve-Path $Exe).Path
@@ -31,14 +39,14 @@ $build = (& $Exe --version)
 $ps = "Windows PowerShell $((powershell.exe -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'))"
 
 $summary = @()
-foreach ($name in 'acceptance', 'robustness', 'desktop', 'put', 'get', 'rotation') {
+foreach ($name in @('acceptance', 'robustness', 'desktop', 'put', 'get', 'rotation') + $Include) {
     $script = Join-Path $PSScriptRoot "$name.ps1"
     $scriptArgs = if ($name -eq 'desktop') { @('-Bin', $Exe, '-OutDir', $shots) } else { @('-Exe', $Exe) }
     Write-Host "=== running $name.ps1"
     $sw = [Diagnostics.Stopwatch]::StartNew()
     # Run under Windows PowerShell 5.1, the shell available everywhere the
     # toolkit runs; the scripts are written for it.
-    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script @scriptArgs 2>&1 | ForEach-Object { "$_" }
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script @scriptArgs 2>&1 | ForEach-Object { $l = "$_"; Write-Host $l; $l }
     $code = $LASTEXITCODE
     # The outputs are committed: replace the user profile path.
     $out = $out | ForEach-Object { $_.Replace($env:USERPROFILE, '%USERPROFILE%') }
