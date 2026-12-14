@@ -327,19 +327,57 @@ fn retry_delay(interval: Duration, attempt: u32) -> Duration {
         .min(MAX_RETRY_DELAY)
 }
 
-/// Stop a session that crossed a limit, retrying until it is stopped or no
-/// longer the active session (`current` returns `None`: stopped or replaced
-/// by someone else). A failed stop leaves the session active (its state is
-/// only removed on success), so giving up would leave the sandbox running
-/// unguarded.
+/// What the guard knows about the session it watches.
+#[derive(Debug)]
+enum Probe<S> {
+    /// Still the active session.
+    Active(S),
+    /// Confirmed stopped or replaced: nothing left to guard.
+    Gone,
+    /// The state could not be read (for example a sharing violation while
+    /// another program holds the file): try again later, never give up on
+    /// it.
+    Unknown,
+}
+
+/// Is the session rooted at `root` and created at `created` still active?
+fn probe(home: &Path, root: &Path, created: u64) -> Probe<SessionState> {
+    let st = match SessionState::load(home) {
+        Ok(Some(st)) if st.root == root && st.created == created => st,
+        Ok(_) => return Probe::Gone,
+        Err(_) => return Probe::Unknown,
+    };
+    match root.try_exists() {
+        Ok(true) => Probe::Active(st),
+        Ok(false) => Probe::Gone,
+        Err(_) => Probe::Unknown,
+    }
+}
+
+/// Stop a session that crossed a limit, retrying until it is stopped or
+/// `current` confirms it is no longer the active session (stopped or
+/// replaced by someone else). A failed stop leaves the session active (its
+/// state is only removed on success), so giving up would leave the sandbox
+/// running unguarded. An unreadable state is probed again later; the guard
+/// never stops a session it could not confirm is still the same one.
 fn enforce_stop<S>(
-    mut current: impl FnMut() -> Option<S>,
+    mut current: impl FnMut() -> Probe<S>,
     mut stop: impl FnMut(&S) -> Result<Option<PathBuf>, String>,
     mut record: impl FnMut(&str),
     mut pause: impl FnMut(u32),
 ) {
-    let mut attempt = 0u32;
-    while let Some(s) = current() {
+    let (mut attempt, mut unknown) = (0u32, 0u32);
+    loop {
+        let s = match current() {
+            Probe::Active(s) => s,
+            Probe::Gone => return,
+            Probe::Unknown => {
+                unknown = unknown.saturating_add(1);
+                pause(unknown);
+                continue;
+            }
+        };
+        unknown = 0;
         attempt = attempt.saturating_add(1);
         match stop(&s) {
             Ok(None) => return,
@@ -355,23 +393,24 @@ fn enforce_stop<S>(
     }
 }
 
-/// Guard loop. Returns when the session is gone, replaced, or stopped by
-/// the guard itself.
+/// Guard loop. Returns when the session is confirmed gone or replaced, or
+/// once the guard itself stopped it. An unreadable session state is read
+/// again at the next interval: a transient failure never ends the guard.
 pub fn run(home: &Path, root: &Path, created: u64, limits: GuardLimits, interval: Duration) {
     loop {
-        let st = match SessionState::load(home) {
-            Ok(Some(st)) if st.root == root && st.created == created => st,
-            // Session stopped, replaced, or state unreadable: nothing to guard.
-            _ => return,
+        let st = match probe(home, root, created) {
+            Probe::Active(st) => st,
+            Probe::Gone => return,
+            Probe::Unknown => {
+                std::thread::sleep(interval);
+                continue;
+            }
         };
-        if !root.exists() {
-            return;
-        }
         if let Verdict::Violation(reason) = check(home, &st.layout().rx_dir(), limits) {
-            // Re-read the state: a concurrent `stop` may have ended the session.
-            match SessionState::load(home) {
-                Ok(Some(s)) if s.root == root && s.created == created => {}
-                _ => return,
+            // Re-read the state: a concurrent `stop` may have ended the
+            // session. If it cannot be read, `enforce_stop` probes again.
+            if let Probe::Gone = probe(home, root, created) {
+                return;
             }
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -386,10 +425,7 @@ pub fn run(home: &Path, root: &Path, created: u64, limits: GuardLimits, interval
             // sandbox id: ask the agent to exit (manual mode: power off).
             let graceful = st.mode != client::SessionMode::Wsb;
             enforce_stop(
-                || match SessionState::load(home) {
-                    Ok(Some(s)) if s.root == root && s.created == created => Some(s),
-                    _ => None,
-                },
+                || probe(home, root, created),
                 |s| client::stop_session(home, s, graceful),
                 |line| {
                     note.push('\n');
@@ -471,6 +507,57 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    fn probe_of(active: bool) -> Probe<()> {
+        if active {
+            Probe::Active(())
+        } else {
+            Probe::Gone
+        }
+    }
+
+    #[test]
+    fn unreadable_state_is_probed_again_never_treated_as_gone() {
+        use std::cell::Cell;
+        // Two unreadable reads, then the session is active: it is stopped.
+        let reads = Cell::new(0);
+        let (stops, pauses) = (Cell::new(0), Cell::new(Vec::new()));
+        enforce_stop(
+            || {
+                reads.set(reads.get() + 1);
+                match reads.get() {
+                    1 | 2 => Probe::Unknown,
+                    3 => Probe::Active(()),
+                    _ => Probe::Gone,
+                }
+            },
+            |_| {
+                stops.set(stops.get() + 1);
+                Ok(None)
+            },
+            |_| {},
+            |n| {
+                let mut v = pauses.take();
+                v.push(n);
+                pauses.set(v);
+            },
+        );
+        assert_eq!(stops.get(), 1);
+        assert_eq!(pauses.take(), vec![1, 2]);
+    }
+
+    #[test]
+    fn probe_reads_the_session_state() {
+        let home = tmp("probe");
+        let root = home.join("sessions").join("s-1");
+        fs::create_dir_all(&root).unwrap();
+        // No state: gone.
+        assert!(matches!(probe(&home, &root, 7), Probe::Gone));
+        // Unreadable state (a folder in its place): unknown, not gone.
+        fs::create_dir(home.join("session.state")).unwrap();
+        assert!(matches!(probe(&home, &root, 7), Probe::Unknown));
+        let _ = fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn failed_stop_is_retried_until_the_session_ends() {
         use std::cell::Cell;
@@ -478,7 +565,7 @@ mod tests {
         let (active, calls, pauses) = (Cell::new(true), Cell::new(0), Cell::new(0));
         let mut log = Vec::new();
         enforce_stop(
-            || active.get().then_some(()),
+            || probe_of(active.get()),
             |_| {
                 calls.set(calls.get() + 1);
                 if calls.get() < 3 {
@@ -498,7 +585,7 @@ mod tests {
         // Someone else stops the session between two failed attempts.
         let (active, calls) = (Cell::new(true), Cell::new(0));
         enforce_stop(
-            || active.get().then_some(()),
+            || probe_of(active.get()),
             |_| {
                 calls.set(calls.get() + 1);
                 Err("still running".into())
@@ -509,7 +596,12 @@ mod tests {
         assert_eq!(calls.get(), 1);
 
         // A session already gone is not stopped at all.
-        enforce_stop(|| None::<()>, |_| panic!("must not stop"), |_| {}, |_| {});
+        enforce_stop(
+            || Probe::<()>::Gone,
+            |_| panic!("must not stop"),
+            |_| {},
+            |_| {},
+        );
     }
 
     #[test]

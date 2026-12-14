@@ -38,7 +38,9 @@ fails and cleans up.
 Every interval, the guard:
 
 1. reads the session state; it exits when the session is stopped or
-   replaced;
+   replaced. A state it cannot read (for example a file briefly locked by
+   another program) is read again at the next interval: it never ends the
+   guard, and the guard never stops a session it could not confirm;
 2. checks the free space of the volume holding the bridge home;
 3. measures the data under the session `rx\` folder.
 
