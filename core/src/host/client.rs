@@ -1,5 +1,5 @@
 //! Host side: session state, channel to the agent and the CLI commands
-//! (`start`, `status`, `exec`, `put`, `stop`).
+//! (`start`, `status`, `exec`, `put`, `get`, `stop`).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
@@ -17,9 +17,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::guard::{self, GuardLimits};
+use super::retrieve::{self, GetLimits};
 use super::sandbox::{
-    self, GUEST_AGENT_EXE, GUEST_RX_DIR, GUEST_STAGING_DIR, GUEST_TX_DIR, ReadOnlyMap, RxWriter,
-    SandboxOptions, SessionLayout,
+    self, GUEST_AGENT_EXE, GUEST_OUT_DIR, GUEST_RX_DIR, GUEST_STAGING_DIR, GUEST_TX_DIR,
+    ReadOnlyMap, RxWriter, SandboxOptions, SessionLayout,
 };
 use super::staging::{self, PutLimits, Staged};
 use crate::protocol::{
@@ -2121,6 +2122,105 @@ pub fn put(opts: PutOptions) -> Result<(), String> {
     println!("path: {reader_path}");
     println!("size: {}", staged.size);
     println!("sha256: {}", crate::sha256::to_hex(&staged.sha256));
+    Ok(())
+}
+
+/// `get` command options.
+#[derive(Debug, Clone)]
+pub struct GetOptions {
+    /// File inside the sandbox (in local mode: a host path read by the
+    /// local agent).
+    pub guest_path: String,
+    /// Host folder to move the file to, named by the host caller; `None`
+    /// keeps it in the quarantine folder.
+    pub host_dir: Option<PathBuf>,
+    /// Largest accepted file.
+    pub max_size: u64,
+}
+
+/// `get` command: have the agent copy a sandbox file into `rx\out`, check
+/// it on the host and copy it into the quarantine folder of the session
+/// (`<home>\quarantine\<session>-get`), then move it to `host_dir` if one
+/// is given. Prints the host path, the size and the SHA-256. The file is
+/// never opened or run by the host.
+pub fn get(opts: GetOptions) -> Result<(), String> {
+    let st = load_session()?;
+    let name = retrieve::guest_file_name(&opts.guest_path)?;
+    if let Some(dir) = &opts.host_dir {
+        // Checked before the transfer, again when the file is moved.
+        if !dir.is_dir() {
+            return Err(format!("{}: not a folder", dir.display()));
+        }
+    }
+    let home = sandbox::home_dir().map_err(|e| e.to_string())?;
+    let layout = st.layout();
+    let session = layout
+        .root
+        .file_name()
+        .ok_or("the session folder has no name")?
+        .to_string_lossy()
+        .into_owned();
+    let quarantine = home
+        .join(sandbox::QUARANTINE_DIR)
+        .join(format!("{session}-get"));
+    let limits = GetLimits {
+        max_size: opts.max_size,
+        min_free_space: st
+            .guard
+            .map(|g| g.limits.min_free_space)
+            .unwrap_or_else(|| GuardLimits::default().min_free_space),
+    };
+    let transfer = retrieve::new_transfer_id();
+    // The local test agent runs on the host: it writes the host path.
+    let out_arg = if st.mode.is_sandbox() {
+        format!(r"{GUEST_OUT_DIR}\{transfer}")
+    } else {
+        layout
+            .out_dir()
+            .join(&transfer)
+            .to_string_lossy()
+            .into_owned()
+    };
+    win::install_ctrl_c_handler();
+    let what = "export the file";
+    let answer = run_agent_helper(
+        &st,
+        vec![
+            "export-file".into(),
+            "--path".into(),
+            opts.guest_path.clone(),
+            "--out".into(),
+            out_arg,
+            "--name".into(),
+            name.clone(),
+            "--max-size".into(),
+            opts.max_size.to_string(),
+        ],
+        check_timeout_ms(opts.max_size),
+        what,
+    )?;
+    let announced = retrieve::parse_announce(&answer).map_err(|e| {
+        format!(
+            "the sandbox could not {what}: {e}: {}",
+            sanitize_line(answer.trim())
+        )
+    })?;
+    let received = retrieve::take_into_quarantine(
+        &layout.out_dir(),
+        &transfer,
+        &name,
+        &announced,
+        &quarantine,
+        limits,
+    )
+    .map_err(|e| format!("received file refused: {e}"))?;
+    let path = match &opts.host_dir {
+        Some(dir) => retrieve::release(&received, dir)?,
+        None => received.path,
+    };
+    println!("path: {}", path.display());
+    println!("size: {}", received.size);
+    println!("sha256: {}", crate::sha256::to_hex(&received.sha256));
     Ok(())
 }
 

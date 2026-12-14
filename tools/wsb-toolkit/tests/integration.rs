@@ -766,3 +766,94 @@ fn put_stages_and_verifies_files() {
     assert!(o.status.success(), "{}", text(&o.stderr));
     assert!(!s.root.exists(), "session dir still present");
 }
+
+fn get(s: &Session, args: &[&str]) -> Output {
+    let child = cmd(&s.home)
+        .arg("get")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_output(child, Duration::from_secs(60))
+}
+
+#[test]
+fn get_brings_files_to_the_quarantine() {
+    let s = Session::start("get", &[]);
+    let session = s.root.file_name().unwrap().to_str().unwrap().to_string();
+    let quarantine = s.home.join("quarantine").join(format!("{session}-get"));
+    let out = s.root.join("rx").join("out");
+    // The local agent reads host paths: this file stands for a guest file.
+    let src = s.home.join("result.txt");
+    std::fs::write(&src, b"hello from the host\r\n").unwrap();
+
+    let o = get(&s, &[src.to_str().unwrap()]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let path = PathBuf::from(put_field(&o, "path:"));
+    assert!(path.starts_with(&quarantine), "{}", path.display());
+    assert_eq!(path.file_name().unwrap(), "result.txt");
+    assert_eq!(put_field(&o, "size:"), "21");
+    assert_eq!(
+        put_field(&o, "sha256:"),
+        "15376beea05a799694f1feed97766b17916995fd85b8faacf25d137edb8b9395"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello from the host\r\n");
+    let mut zone = path.clone().into_os_string();
+    zone.push(":Zone.Identifier");
+    assert!(std::fs::read_to_string(&zone).unwrap().contains("ZoneId=3"));
+    assert_eq!(
+        std::fs::read_dir(&out).unwrap().count(),
+        0,
+        "transfer folder left in rx\\out"
+    );
+    assert!(src.exists(), "the source is copied, not moved");
+
+    // With a host folder: moved there, nothing new left in the quarantine.
+    let dest = s.home.join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    let o = get(&s, &[src.to_str().unwrap(), dest.to_str().unwrap()]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(
+        PathBuf::from(put_field(&o, "path:")),
+        dest.join("result.txt")
+    );
+    assert_eq!(
+        std::fs::read(dest.join("result.txt")).unwrap(),
+        b"hello from the host\r\n"
+    );
+    assert_eq!(std::fs::read_dir(&quarantine).unwrap().count(), 1);
+    // An existing file is never replaced: the copy stays in the quarantine.
+    std::fs::write(dest.join("result.txt"), b"mine").unwrap();
+    let o = get(&s, &[src.to_str().unwrap(), dest.to_str().unwrap()]);
+    assert_eq!(code(&o), 1);
+    assert!(text(&o.stderr).contains("stays in"), "{}", text(&o.stderr));
+    assert_eq!(std::fs::read(dest.join("result.txt")).unwrap(), b"mine");
+    assert_eq!(std::fs::read_dir(&quarantine).unwrap().count(), 2);
+
+    // Refusals leave nothing in rx\out or the quarantine.
+    let bad_name = s.home.join("a:b");
+    for args in [
+        vec!["--max-size", "20", src.to_str().unwrap()],
+        vec![s.home.join("missing.txt").to_str().unwrap()],
+        vec![s.root.join("rx").to_str().unwrap()],
+        vec![bad_name.to_str().unwrap()],
+        vec![r"C:\x\NUL"],
+        vec![
+            src.to_str().unwrap(),
+            s.home.join("nofolder").to_str().unwrap(),
+        ],
+    ] {
+        let o = get(&s, &args);
+        assert_eq!(code(&o), 1, "{args:?} accepted: {}", text(&o.stdout));
+        assert!(!text(&o.stderr).is_empty());
+    }
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&quarantine).unwrap().count(), 2);
+
+    // The quarantine outlives the session: the user reviews it.
+    let o = s.stop();
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(!s.root.exists(), "session dir still present");
+    assert!(path.exists());
+}
