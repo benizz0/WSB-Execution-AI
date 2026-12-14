@@ -94,10 +94,16 @@ function Appended([string]$Path) {
     $i = New-Object IO.FileInfo $Path
     if ($i.Exists) { $i.Length } else { -1 }
 }
+# Desktop transport segments past 0 seen so far: from the segment files
+# (desktop.N.bin in tx\ or rx\) and from desktop.log ("switched to
+# transport segment N"). The log alone is not enough: it is capped at
+# 1 MiB and each desktop request adds a line, so later lines are dropped.
 function DesktopSwitches([string]$Root) {
+    $seen = @(Get-ChildItem (Join-Path $Root 'tx'), (Join-Path $Root 'rx') -Filter 'desktop.*.bin' -ErrorAction SilentlyContinue |
+            ForEach-Object { if ($_.Name -match '^desktop\.(\d+)\.bin$') { [int]$Matches[1] } })
     $log = Get-Content -Raw -ErrorAction SilentlyContinue (Join-Path $Root 'rx\desktop.log')
-    # The desktop agent logs "switched to transport segment N".
-    @([regex]::Matches("$log", 'switched to (?:transport )?segment (\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
+    $seen += @([regex]::Matches("$log", 'switched to (?:transport )?segment (\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
+    @($seen | Where-Object { $_ -ge 1 } | Sort-Object -Unique)
 }
 
 # 1. Before: the POC build.
@@ -193,7 +199,7 @@ try {
     $moved = $switches.Count -gt $before
     Check 'no desktop request failed while filling the transport' ($bad -eq 0) "$bad of $n failed $lastErr"
     $asked = ([regex]::Matches("$(Get-Content -Raw -ErrorAction SilentlyContinue (Join-Path $root 'rx\desktop.log'))", 'asking for transport segment')).Count
-    Info ("guest-to-host desktop file of segment 0: {0:N0} bytes (the agent asks for the next segment above {1:N0}); requests for a segment logged: {2}" -f (Appended $rx), ($Limit / 2), $asked)
+    Info ("guest-to-host desktop file of segment 0: {0:N0} bytes (the agent asks for the next segment above {1:N0}); requests for a segment in desktop.log (capped at 1 MiB): {2}" -f (Appended $rx), ($Limit / 2), $asked)
     if ($moved) {
         Info ("desktop transport moved to segment {0} after {1:N0} more requests from {2} clients in {3:N0} s" -f ($switches | Measure-Object -Maximum).Maximum, $n, $Workers, $sw.Elapsed.TotalSeconds)
         $f = Join-Path $work 'after.png'
