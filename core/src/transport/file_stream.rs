@@ -17,9 +17,15 @@
 //! offset 4   format version = 1      (u32 LE)
 //! offset 8   committed length N      (u64 LE)
 //! offset 16  !N (bitwise not)        (u64 LE)  torn-read detection
-//! offset 24  reserved                (8 bytes)
+//! offset 24  segment number          (u64 LE)  written once, at creation
 //! offset 32  data[0 .. capacity]     (file pre-sized, sparse)
 //! ```
+//!
+//! A session uses a sequence of file pairs ("segments", see
+//! [`segment_path`]): when a pair fills up, the protocol moves to the next
+//! one. The segment number of a log file lets the reader check that it
+//! opened the file it was told to (it was 0, "reserved", in the first
+//! format, which is the number of the first segment).
 //!
 //! In both formats the stream is append-only from the protocol's point of
 //! view, and reaching the end of the available data is *not* a
@@ -175,13 +181,33 @@ pub fn verify_regular_file(
     Ok(info.identity)
 }
 
-fn encode_header(committed: u64) -> [u8; LOG_HEADER as usize] {
+fn encode_header(committed: u64, segment: u64) -> [u8; LOG_HEADER as usize] {
     let mut h = [0u8; LOG_HEADER as usize];
     h[0..4].copy_from_slice(&LOG_MAGIC);
     h[4..8].copy_from_slice(&LOG_VERSION.to_le_bytes());
     h[8..16].copy_from_slice(&committed.to_le_bytes());
     h[16..24].copy_from_slice(&(!committed).to_le_bytes());
+    h[24..32].copy_from_slice(&segment.to_le_bytes());
     h
+}
+
+/// Path of the file of `segment` for a transport file whose first segment
+/// is `base`: segment 0 is `base` itself, segment n of `dir\stream.bin` is
+/// `dir\stream.n.bin`. Both ends derive the names from the number, so no
+/// path ever travels in a frame.
+pub fn segment_path(base: &Path, segment: u64) -> PathBuf {
+    if segment == 0 {
+        return base.to_path_buf();
+    }
+    let stem = base
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = match base.extension() {
+        Some(ext) => format!("{stem}.{segment}.{}", ext.to_string_lossy()),
+        None => format!("{stem}.{segment}"),
+    };
+    base.with_file_name(name)
 }
 
 /// Parse a log header: `Ok(None)` for a torn read (copies disagree).
@@ -232,6 +258,17 @@ pub fn create_transport_file(
     format: Format,
     capacity: u64,
 ) -> Result<FileIdentity, TransportError> {
+    create_segment_file(path, format, capacity, 0)
+}
+
+/// [`create_transport_file`] for the file of `segment`: a `Log` file
+/// records the number in its header (an `Append` file has no header).
+pub fn create_segment_file(
+    path: &Path,
+    format: Format,
+    capacity: u64,
+    segment: u64,
+) -> Result<FileIdentity, TransportError> {
     let f = base_options(0)
         .read(true)
         .write(true)
@@ -240,7 +277,7 @@ pub fn create_transport_file(
     let id = verify_regular_file(&f, path, None)?;
     if format == Format::Log {
         let _ = win::set_sparse(&f);
-        write_full_at(&f, &encode_header(0), 0)?;
+        write_full_at(&f, &encode_header(0, segment), 0)?;
         f.set_len(LOG_HEADER + capacity)?;
     }
     Ok(id)
@@ -353,6 +390,29 @@ impl FileReader {
             ));
         }
         parse_header(&h)
+    }
+
+    /// Segment number recorded in the header of a `Log` file.
+    pub fn segment(&mut self) -> Result<u64, TransportError> {
+        if self.format != Format::Log {
+            return Err(TransportError::Disconnected(
+                "an append transport file has no segment number".into(),
+            ));
+        }
+        let mut h = [0u8; LOG_HEADER as usize];
+        if self.read_at(&mut h, 0)? != h.len() {
+            return Err(TransportError::Disconnected(
+                "transport header truncated".into(),
+            ));
+        }
+        parse_header(&h)?;
+        Ok(u64::from_le_bytes(h[24..32].try_into().unwrap()))
+    }
+
+    /// Current length of the file (`Append`: bytes written by the peer so
+    /// far). Read through the open handle: the path is not looked up again.
+    pub fn file_len(&self) -> Result<u64, TransportError> {
+        Ok(self.file.metadata()?.len())
     }
 
     /// Single non-blocking read attempt at the current offset.
@@ -541,18 +601,30 @@ impl FileWriter {
         self.committed
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.committed == 0
-    }
-
-    /// Write `data` entirely after the current end of the stream.
-    pub fn write_all(&mut self, data: &[u8]) -> Result<(), TransportError> {
+    /// Bytes written so far by every writer: a shared `Log` file re-reads
+    /// its committed length (call it under the external lock).
+    pub fn refresh(&mut self) -> Result<u64, TransportError> {
         if self.shared && self.format == Format::Log {
             let mut h = [0u8; 24];
             read_full_at(&self.file, &mut h, 0)?;
             self.committed = parse_header(&h)?
                 .ok_or_else(|| TransportError::Disconnected("corrupt transport header".into()))?;
         }
+        Ok(self.committed)
+    }
+
+    /// Data capacity of the file.
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.committed == 0
+    }
+
+    /// Write `data` entirely after the current end of the stream.
+    pub fn write_all(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        self.refresh()?;
         let end = self.committed.saturating_add(data.len() as u64);
         if end > self.capacity {
             return Err(TransportError::LimitReached {
@@ -574,7 +646,7 @@ impl FileWriter {
                 }
                 // Publish: value and complement in a single 16-byte write,
                 // after the data (same host cache, ordered).
-                let h = encode_header(end);
+                let h = encode_header(end, 0);
                 write_full_at(&self.file, &h[8..24], 8)?;
             }
         }

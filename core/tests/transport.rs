@@ -273,3 +273,55 @@ fn oversized_frame_rejected_without_waiting_for_payload() {
     let e = fr.read_frame(Some(Instant::now() + Duration::from_secs(2)), None);
     assert!(matches!(e, Err(ReadError::Frame(_))));
 }
+
+#[test]
+fn segment_paths_are_derived_from_the_first_file() {
+    use wsb_core::transport::file_stream::segment_path;
+    let base = PathBuf::from(r"C:\bridge\tx\stream.bin");
+    assert_eq!(segment_path(&base, 0), base);
+    assert_eq!(
+        segment_path(&base, 1),
+        PathBuf::from(r"C:\bridge\tx\stream.1.bin")
+    );
+    assert_eq!(
+        segment_path(&PathBuf::from(r"C:\b\desktop.bin"), 42),
+        PathBuf::from(r"C:\b\desktop.42.bin")
+    );
+}
+
+#[test]
+fn log_header_records_the_segment_number() {
+    use wsb_core::transport::file_stream::create_segment_file;
+    let d = tmpdir("segment");
+    let first = d.join("stream.bin");
+    let id0 = create_transport_file(&first, Format::Log, 4096).unwrap();
+    let mut r0 = FileReader::open(&first, Format::Log, FAST, 4096, true, Some(id0)).unwrap();
+    assert_eq!(r0.segment().unwrap(), 0);
+    let next = d.join("stream.5.bin");
+    let id5 = create_segment_file(&next, Format::Log, 4096, 5).unwrap();
+    let mut w = FileWriter::open(&next, Format::Log, 4096, false, true, Some(id5)).unwrap();
+    w.write_all(b"data").unwrap();
+    assert_eq!(w.refresh().unwrap(), 4);
+    let mut r5 = FileReader::open(&next, Format::Log, FAST, 4096, true, Some(id5)).unwrap();
+    // Writes publish the committed length only: the number stays.
+    assert_eq!(r5.segment().unwrap(), 5);
+    let mut buf = [0u8; 8];
+    assert_eq!(r5.try_read(&mut buf).unwrap(), 4);
+    assert_eq!(&buf[..4], b"data");
+    // An append file has no header, hence no number.
+    let rx = d.join("rx.bin");
+    let idr = create_segment_file(&rx, Format::Append, 4096, 5).unwrap();
+    let mut ra = FileReader::open(&rx, Format::Append, FAST, 4096, false, Some(idr)).unwrap();
+    assert!(ra.segment().is_err());
+    assert_eq!(ra.file_len().unwrap(), 0);
+}
+
+#[test]
+fn shared_writer_refresh_sees_other_writers() {
+    let (mut a, _r, p) = pair("refresh", Format::Log, 4096, false);
+    let mut b = FileWriter::open(&p, Format::Log, 4096, false, true, None).unwrap();
+    a.write_all(b"12345").unwrap();
+    assert_eq!(b.len(), 0);
+    assert_eq!(b.refresh().unwrap(), 5);
+    assert_eq!(b.capacity(), 4096);
+}
