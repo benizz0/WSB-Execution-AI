@@ -17,10 +17,14 @@
 param(
     [string]$Exe = "$PSScriptRoot\..\..\target\release\wsb-toolkit.exe",
     [string]$Date = (Get-Date -Format 'yyyy-MM-dd'),
-    [ValidateSet('desktop-limit', 'display', 'host-power', 'long-session')]
     [string[]]$Include = @()
 )
 $ErrorActionPreference = 'Stop'
+# "a,b" arrives as one string through powershell.exe -File.
+$Include = @($Include | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+foreach ($i in $Include) {
+    if ($i -notin 'desktop-limit', 'display', 'host-power', 'long-session') { throw "unknown -Include scenario: $i" }
+}
 $Exe = (Resolve-Path $Exe).Path
 & $Exe status *> $null
 if ($LASTEXITCODE -eq 0) { throw 'a session is already active; stop it first' }
