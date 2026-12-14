@@ -269,19 +269,6 @@ impl DesktopAgent {
     /// the host for the next segment once the file is half full.
     fn send(&mut self, frame: Frame) -> Result<(), String> {
         let len = (HEADER_LEN + frame.payload.len()) as u64;
-        if !self.requested && self.writer.len() + len > self.request_at {
-            self.requested = true;
-            let next = Rotate {
-                segment: self.segment + 1,
-            };
-            log(&format!("asking for transport segment {}", next.segment));
-            write_frame(
-                &mut self.writer,
-                &Frame::new(MessageType::RotateRequest, SESSION_STREAM, next.encode()),
-                self.max_payload_out,
-            )
-            .map_err(|e| format!("writer stopped: {e}"))?;
-        }
         if self.writer.len() + len > self.soft_limit {
             let msg = format!(
                 "guest-to-host transport limit reached ({} bytes), desktop agent stopping",
@@ -297,7 +284,23 @@ impl DesktopAgent {
             return Err(msg);
         }
         write_frame(&mut self.writer, &frame, self.max_payload_out)
-            .map_err(|e| format!("writer stopped: {e}"))
+            .map_err(|e| format!("writer stopped: {e}"))?;
+        // After the data that crossed the threshold: the host checks how
+        // far into the file a request comes.
+        if !self.requested && self.writer.len() > self.request_at {
+            self.requested = true;
+            let next = Rotate {
+                segment: self.segment + 1,
+            };
+            log(&format!("asking for transport segment {}", next.segment));
+            write_frame(
+                &mut self.writer,
+                &Frame::new(MessageType::RotateRequest, SESSION_STREAM, next.encode()),
+                self.max_payload_out,
+            )
+            .map_err(|e| format!("writer stopped: {e}"))?;
+        }
+        Ok(())
     }
 
     fn error(&mut self, sid: u32, code: ErrorCode, msg: String) -> Result<(), String> {

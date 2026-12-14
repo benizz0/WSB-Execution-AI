@@ -257,27 +257,39 @@ impl WriteLoop {
 
     fn write(&mut self, f: &Frame) -> Result<(), String> {
         let len = (HEADER_LEN + f.payload.len()) as u64;
-        if !self.requested && self.writer.len() + len > self.request_at {
-            self.requested = true;
-            let next = Rotate {
-                segment: self.segment + 1,
-            };
-            log(&format!(
-                "guest-to-host file at {} bytes, asking for segment {}",
-                self.writer.len(),
-                next.segment
-            ));
-            let req = Frame::new(MessageType::RotateRequest, SESSION_STREAM, next.encode());
-            write_frame(&mut self.writer, &req, self.max_payload)
-                .map_err(|e| format!("writer stopped: {e}"))?;
-        }
         while self.writer.len() + len > self.soft_limit {
             if self.writer.is_empty() {
                 return Err(self.limit_reached("a frame is larger than the transport file"));
             }
+            self.request_rotation()?;
             self.wait_rotation()?;
         }
         write_frame(&mut self.writer, f, self.max_payload)
+            .map_err(|e| format!("writer stopped: {e}"))?;
+        if self.writer.len() > self.request_at {
+            self.request_rotation()?;
+        }
+        Ok(())
+    }
+
+    /// Ask the host for the next segment, once per segment. Sent after the
+    /// data that crossed the threshold: the host checks how far into the
+    /// file a request comes.
+    fn request_rotation(&mut self) -> Result<(), String> {
+        if self.requested {
+            return Ok(());
+        }
+        self.requested = true;
+        let next = Rotate {
+            segment: self.segment + 1,
+        };
+        log(&format!(
+            "guest-to-host file at {} bytes, asking for segment {}",
+            self.writer.len(),
+            next.segment
+        ));
+        let req = Frame::new(MessageType::RotateRequest, SESSION_STREAM, next.encode());
+        write_frame(&mut self.writer, &req, self.max_payload)
             .map_err(|e| format!("writer stopped: {e}"))
     }
 
@@ -825,12 +837,12 @@ mod tests {
             [
                 MessageType::Stdout,
                 MessageType::Stdout,
-                MessageType::RotateRequest,
                 MessageType::Stdout,
+                MessageType::RotateRequest,
                 MessageType::Rotate,
             ]
         );
-        assert_eq!(Rotate::decode(&old[2].payload).unwrap().segment, 1);
+        assert_eq!(Rotate::decode(&old[3].payload).unwrap().segment, 1);
         assert_eq!(Rotate::decode(&old[4].payload).unwrap().segment, 1);
         let new = frames_of(&rx1, cap);
         assert_eq!(new, [output(3), output(4)]);
