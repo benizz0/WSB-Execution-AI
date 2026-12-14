@@ -105,6 +105,13 @@ struct Agent {
     /// main thread never blocks on a full queue, so it keeps reading the
     /// host's frames (and the rotation that frees the queue).
     backlog: VecDeque<Frame>,
+    /// Host frames read while a rotation notice waits in `backlog`: they
+    /// are dispatched once the notice is in the writer queue. The output
+    /// pumps of a process send straight to that queue, so a process
+    /// started earlier could get its output into the guest-to-host file
+    /// of the previous segment, which a client that opened the new one
+    /// never reads.
+    deferred: VecDeque<Frame>,
     processes: HashMap<u32, RunningProcess>,
     writer_failed: Arc<AtomicBool>,
     /// Segment of the host-to-guest file being read.
@@ -422,6 +429,7 @@ pub fn run(cfg: AgentConfig) -> Result<(), String> {
         cfg,
         out: out_tx,
         backlog: VecDeque::new(),
+        deferred: VecDeque::new(),
         processes: HashMap::new(),
         writer_failed,
         segment: 0,
@@ -522,6 +530,36 @@ impl Agent {
         self.flush_backlog();
     }
 
+    /// A rotation notice is still waiting for room in the writer queue.
+    fn rotation_pending(&self) -> bool {
+        self.backlog
+            .iter()
+            .any(|f| f.stream_id == SESSION_STREAM && f.msg_type == MessageType::Rotate)
+    }
+
+    /// Dispatch a host frame, or keep it while a rotation notice waits.
+    /// Returns true when the session must stop (Shutdown received).
+    fn receive(&mut self, frame: Frame) -> bool {
+        if self.rotation_pending() || !self.deferred.is_empty() {
+            self.deferred.push_back(frame);
+            return false;
+        }
+        self.dispatch(frame)
+    }
+
+    /// Dispatch the kept frames, in order, once no rotation notice waits.
+    fn dispatch_deferred(&mut self) -> bool {
+        while !self.rotation_pending() {
+            let Some(f) = self.deferred.pop_front() else {
+                break;
+            };
+            if self.dispatch(f) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn flush_backlog(&mut self) {
         while let Some(f) = self.backlog.pop_front() {
             match self.out.try_send(f) {
@@ -583,7 +621,21 @@ impl Agent {
     /// Returns Ok(true) on a requested shutdown.
     fn main_loop(&mut self, frames: &mut FrameReader) -> Result<bool, String> {
         loop {
-            let deadline = Instant::now() + Duration::from_millis(250);
+            if self.dispatch_deferred() {
+                return Ok(true);
+            }
+            if self.deferred.len() >= MAX_BACKLOG {
+                // Too many kept frames: stop reading until the writer takes
+                // the notice.
+                thread::sleep(Duration::from_millis(5));
+                self.housekeeping();
+                if self.writer_failed.load(Ordering::SeqCst) {
+                    return Err("guest-to-host writer failed".into());
+                }
+                continue;
+            }
+            let wait = if self.deferred.is_empty() { 250 } else { 5 };
+            let deadline = Instant::now() + Duration::from_millis(wait);
             match frames.read_frame(Some(deadline), None) {
                 Ok(frame)
                     if frame.stream_id == SESSION_STREAM
@@ -596,7 +648,7 @@ impl Agent {
                     }
                 }
                 Ok(frame) => {
-                    if self.dispatch(frame) {
+                    if self.receive(frame) {
                         return Ok(true);
                     }
                 }
@@ -872,6 +924,50 @@ mod tests {
         let p = ErrorPayload::decode(&last.payload).unwrap();
         assert_eq!(p.code, ErrorCode::TransportLimit);
         assert!(std::fs::metadata(&rx0).unwrap().len() <= cap);
+    }
+
+    #[test]
+    fn frames_wait_for_a_queued_rotation_notice() {
+        let d = tmp("barrier");
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut agent = Agent {
+            cfg: AgentConfig::new(d.join("tx.bin"), d.join("rx.bin")),
+            out: tx,
+            backlog: VecDeque::new(),
+            deferred: VecDeque::new(),
+            processes: HashMap::new(),
+            writer_failed: Arc::new(AtomicBool::new(false)),
+            segment: 1,
+            rotations: Rotations::default(),
+        };
+        // Writer queue full: the notice stays in the backlog.
+        agent.send(output(0));
+        let notice = Frame::new(
+            MessageType::Rotate,
+            SESSION_STREAM,
+            Rotate { segment: 1 }.encode(),
+        );
+        agent.send(notice.clone());
+        assert!(agent.rotation_pending());
+        // A frame of the new segment is kept, not dispatched.
+        let hb = Frame::new(MessageType::Heartbeat, 7, Vec::new());
+        assert!(!agent.receive(hb.clone()));
+        assert_eq!(agent.deferred.len(), 1);
+        assert!(!agent.dispatch_deferred());
+        assert_eq!(agent.deferred.len(), 1);
+        // The writer takes a frame: the notice goes in, then the kept frame
+        // is dispatched (its answer comes after the notice).
+        assert_eq!(rx.recv().unwrap(), output(0));
+        agent.flush_backlog();
+        assert!(!agent.rotation_pending());
+        assert_eq!(rx.recv().unwrap(), notice);
+        assert!(!agent.dispatch_deferred());
+        assert!(agent.deferred.is_empty());
+        assert_eq!(rx.recv().unwrap(), hb);
+        // With nothing kept and no notice waiting, frames are dispatched.
+        assert!(!agent.receive(hb.clone()));
+        assert!(agent.deferred.is_empty());
+        assert_eq!(rx.recv().unwrap(), hb);
     }
 
     #[test]
