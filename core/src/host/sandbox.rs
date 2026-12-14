@@ -23,6 +23,11 @@ pub const GUEST_RX_DIR: &str = r"C:\bridge\rx";
 pub const GUEST_AGENT_EXE: &str = r"C:\bridge\agent\wsb-agent.exe";
 /// Parent of the extra read-only folders (`start --map-ro`).
 pub const GUEST_INPUT_DIR: &str = r"C:\bridge\in";
+/// Name of the session staging folder (`put`): `<session>\staging` on the
+/// host, mapped read-only as [`GUEST_STAGING_DIR`]. Reserved among the
+/// `--map-ro` mount points.
+pub const STAGING_DIR: &str = "staging";
+pub const GUEST_STAGING_DIR: &str = r"C:\bridge\in\staging";
 pub const MAX_READ_ONLY_MAPS: usize = 16;
 pub const STREAM_FILE: &str = "stream.bin";
 pub const AGENT_LOG: &str = "agent.log";
@@ -82,6 +87,8 @@ impl SessionLayout {
         fs::create_dir(l.agent_dir())?;
         fs::create_dir(l.tx_dir())?;
         fs::create_dir(l.rx_dir())?;
+        // Must exist before the sandbox starts: it is mapped at start-up.
+        fs::create_dir(l.staging_dir())?;
         Ok(l)
     }
 
@@ -93,6 +100,11 @@ impl SessionLayout {
     }
     pub fn rx_dir(&self) -> PathBuf {
         self.root.join("rx")
+    }
+    /// Files copied by `put`, one sub-folder per transfer. Written by the
+    /// host only, read-only in the sandbox.
+    pub fn staging_dir(&self) -> PathBuf {
+        self.root.join(STAGING_DIR)
     }
     pub fn tx_file(&self) -> PathBuf {
         self.tx_dir().join(STREAM_FILE)
@@ -237,7 +249,8 @@ pub fn resolve_read_only_maps(
         .and_then(|h| plain_local_path(&h))
         .ok_or("cannot resolve the bridge home directory")?;
     let mut maps: Vec<ReadOnlyMap> = Vec::new();
-    let mut used = Vec::new();
+    // `C:\bridge\in\staging` is the staging folder of the session.
+    let mut used = vec![STAGING_DIR.to_string()];
     for r in requested {
         let canon = fs::canonicalize(r).map_err(|e| format!("--map-ro {}: {e}", r.display()))?;
         if !fs::metadata(&canon).map(|m| m.is_dir()).unwrap_or(false) {
@@ -305,6 +318,7 @@ pub fn sandbox_config_xml(
     x.push_str(&folder(layout.agent_dir(), GUEST_AGENT_DIR, true));
     x.push_str(&folder(layout.tx_dir(), GUEST_TX_DIR, true));
     x.push_str(&folder(layout.rx_dir(), GUEST_RX_DIR, false));
+    x.push_str(&folder(layout.staging_dir(), GUEST_STAGING_DIR, true));
     for m in &opts.read_only {
         x.push_str(&folder(m.host.clone(), &m.guest, true));
     }
@@ -731,7 +745,9 @@ fn quarantine_rx(layout: &SessionLayout, home: &Path) -> io::Result<PathBuf> {
 /// Delete a session directory. Retries for a while because the sandbox may
 /// still hold handles right after being stopped.
 ///
-/// `agent\` and `tx\` (read-only in the sandbox) only hold files. `rx\` is
+/// `agent\` and `tx\` (read-only in the sandbox) only hold files.
+/// `staging\` (read-only in the sandbox, written by the host only) holds
+/// one level of sub-folders, one per `put`. `rx\` is
 /// written by the sandbox: see [`RxWriter`] for how deep it is removed.
 /// What cannot be removed from `rx\` (a sub-folder while the sandbox may
 /// still write, a tree over the bounds, or anything still failing at the
@@ -754,6 +770,8 @@ pub fn cleanup_session(
         for d in [layout.agent_dir(), layout.tx_dir()] {
             left.extend(remove_tree(&d, MAX_CLEANUP_ENTRIES, 0).paths());
         }
+        // Absent in sessions created by older builds: nothing to remove.
+        left.extend(remove_tree(&layout.staging_dir(), MAX_CLEANUP_ENTRIES, 1).paths());
         let rx = remove_tree(&layout.rx_dir(), MAX_CLEANUP_ENTRIES, rx_depth);
         if !rx.is_empty() {
             if !rx.refused.is_empty() || Instant::now() >= until {
@@ -809,7 +827,8 @@ mod tests {
         let a = t.join("a").join("Setup Files");
         let b = t.join("b").join("setup files");
         let odd = t.join("c").join("x&y#z");
-        for d in [&home, &a, &b, &odd] {
+        let staging = t.join("d").join("Staging");
+        for d in [&home, &a, &b, &odd, &staging] {
             fs::create_dir_all(d).unwrap();
         }
         fs::create_dir_all(home.join("sessions")).unwrap();
@@ -820,6 +839,9 @@ mod tests {
         assert_eq!(m[1].guest, r"C:\bridge\in\setup files-2");
         assert_eq!(m[2].guest, r"C:\bridge\in\x_y_z");
         assert!(!m[0].host.to_string_lossy().starts_with(r"\\?\"));
+        // The staging mount point of the session is reserved.
+        let m = resolve_read_only_maps(&[staging], &home).unwrap();
+        assert_eq!(m[0].guest, r"C:\bridge\in\Staging-2");
 
         let bad = |p: PathBuf| resolve_read_only_maps(&[p], &home).is_err();
         assert!(bad(home.clone()), "home itself");
@@ -844,7 +866,10 @@ mod tests {
         let layout = SessionLayout::new(PathBuf::from(r"C:\h\s"));
         let x = sandbox_config_xml(&layout, &SandboxOptions::default(), None);
         assert!(x.contains("<Networking>Disable</Networking>"));
-        assert_eq!(x.matches("<MappedFolder>").count(), 3);
+        assert_eq!(x.matches("<MappedFolder>").count(), 4);
+        assert!(x.contains(
+            "<HostFolder>C:\\h\\s\\staging</HostFolder>\n      <SandboxFolder>C:\\bridge\\in\\staging</SandboxFolder>\n      <ReadOnly>true</ReadOnly>"
+        ));
 
         let o = SandboxOptions {
             network: true,
@@ -900,6 +925,10 @@ mod tests {
         fs::write(rx.join("a").join("b").join("f"), b"y").unwrap();
         junction(&rx.join("link"), &outside);
         junction(&rx.join("a").join("link"), &outside);
+        // A `put` transfer: one sub-folder of the staging folder.
+        let transfer = layout.staging_dir().join("p-1");
+        fs::create_dir(&transfer).unwrap();
+        fs::write(transfer.join("in.txt"), b"in").unwrap();
         (home, layout, outside)
     }
 
