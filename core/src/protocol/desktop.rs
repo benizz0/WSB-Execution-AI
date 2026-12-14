@@ -5,8 +5,14 @@
 //! sandbox screen scaled down to the configured width (aspect ratio kept,
 //! never scaled up). Screenshots are taken in that space too, so a position
 //! read on a screenshot can be sent back as is.
+//!
+//! A screenshot does not travel in the transport file: the agent writes it
+//! to its own file in `rx\shots\` and the result only carries its name, size
+//! and SHA-256 (see [`ImageFile`]). The transport file then no longer fills
+//! up with images.
 
 use super::frame::{FrameError, PayloadReader, put_string};
+use crate::sha256::DIGEST_LEN;
 
 /// Default logical screen width (`start --desktop-width`).
 pub const DEFAULT_DESKTOP_WIDTH: u32 = 1280;
@@ -17,6 +23,13 @@ pub const MAX_RESULT_TEXT: usize = 64 * 1024;
 /// Upper bound of one encoded screenshot accepted by the host.
 pub const MAX_IMAGE_BYTES: u32 = 64 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 16 * 1024;
+/// Sub-folder of the session `rx\` folder that receives the screenshot
+/// files.
+pub const SHOTS_DIR: &str = "shots";
+/// Random part of a screenshot file name, in bytes (hex in the name).
+pub const IMAGE_ID_LEN: usize = 16;
+/// Longest screenshot file name accepted in a result.
+pub const MAX_IMAGE_NAME: usize = 64;
 /// Largest absolute coordinate accepted in a request.
 pub const MAX_COORD: i32 = 1 << 20;
 pub const MAX_SCROLL: i32 = 100;
@@ -334,8 +347,7 @@ impl DesktopRequest {
     }
 }
 
-/// Metadata of a screenshot; the encoded bytes travel in `DesktopData`
-/// frames sent before the `DesktopResult`.
+/// Metadata of a screenshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageInfo {
     pub format: ImageFormat,
@@ -343,7 +355,43 @@ pub struct ImageInfo {
     pub height: u32,
     pub screen_width: u32,
     pub screen_height: u32,
+    /// Size of the encoded image in bytes (the size of its file).
     pub data_len: u32,
+}
+
+/// A screenshot written by the agent to `rx\shots\<name>`. The host opens
+/// only this name, checks it is a plain file of `info.data_len` bytes with
+/// this SHA-256 and the signature of `info.format`, then deletes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageFile {
+    pub info: ImageInfo,
+    /// File name in [`SHOTS_DIR`], checked by [`check_image_file_name`].
+    pub name: String,
+    pub sha256: [u8; DIGEST_LEN],
+}
+
+/// File name of a screenshot: the id in lowercase hex and the extension of
+/// the format, for example `0f3a...9c.png`.
+pub fn image_file_name(id: &[u8; IMAGE_ID_LEN], format: ImageFormat) -> String {
+    format!("{}.{}", crate::sha256::to_hex(id), format.extension())
+}
+
+/// Accept only names [`image_file_name`] can produce for `format`: exactly
+/// `2 * IMAGE_ID_LEN` lowercase hex digits, a dot and the extension. No path
+/// separator, drive, stream (`:`), wildcard, reserved device name or
+/// trailing dot or space can get through.
+pub fn check_image_file_name(name: &str, format: ImageFormat) -> Result<(), &'static str> {
+    let (id, ext) = name.split_once('.').ok_or("no extension")?;
+    if ext != format.extension() {
+        return Err("extension does not match the image format");
+    }
+    if id.len() != 2 * IMAGE_ID_LEN {
+        return Err("bad id length");
+    }
+    if !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("id is not lowercase hex");
+    }
+    Ok(())
 }
 
 /// Final answer to a request (message type `DesktopResult`). Failures are
@@ -351,11 +399,12 @@ pub struct ImageInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopResult {
     Text(String),
-    Image(ImageInfo),
+    Image(ImageFile),
 }
 
 const RESULT_TEXT: u8 = 0;
-const RESULT_IMAGE: u8 = 1;
+// 1 was the screenshot sent in `DesktopData` frames (before #5): refused.
+const RESULT_IMAGE_FILE: u8 = 2;
 
 impl DesktopResult {
     pub fn encode(&self) -> Vec<u8> {
@@ -365,8 +414,9 @@ impl DesktopResult {
                 out.extend_from_slice(&[RESULT_TEXT, 0, 0, 0]);
                 out.extend_from_slice(super::frame::truncate_utf8(t, MAX_RESULT_TEXT).as_bytes());
             }
-            Self::Image(i) => {
-                out.extend_from_slice(&[RESULT_IMAGE, 0, 0, 0]);
+            Self::Image(f) => {
+                let i = &f.info;
+                out.extend_from_slice(&[RESULT_IMAGE_FILE, 0, 0, 0]);
                 out.extend_from_slice(&[i.format as u8, 0, 0, 0]);
                 for v in [
                     i.width,
@@ -377,6 +427,8 @@ impl DesktopResult {
                 ] {
                     out.extend_from_slice(&v.to_le_bytes());
                 }
+                out.extend_from_slice(&f.sha256);
+                put_string(&mut out, &f.name);
             }
         }
         out
@@ -394,7 +446,7 @@ impl DesktopResult {
                 }
                 Ok(Self::Text(String::from_utf8_lossy(t).into_owned()))
             }
-            RESULT_IMAGE => {
+            RESULT_IMAGE_FILE => {
                 let format = ImageFormat::from_u8(r.u8()?)
                     .ok_or(FrameError::InvalidPayload("unknown image format"))?;
                 zero(&mut r, 3)?;
@@ -406,6 +458,11 @@ impl DesktopResult {
                     screen_height: r.u32()?,
                     data_len: r.u32()?,
                 };
+                let sha256: [u8; DIGEST_LEN] = r
+                    .bytes(DIGEST_LEN)?
+                    .try_into()
+                    .map_err(|_| FrameError::InvalidPayload("truncated payload"))?;
+                let name = r.string(MAX_IMAGE_NAME)?;
                 r.finish()?;
                 let dims = [
                     info.width,
@@ -419,7 +476,8 @@ impl DesktopResult {
                 if info.data_len == 0 || info.data_len > MAX_IMAGE_BYTES {
                     return Err(FrameError::InvalidPayload("bad image size"));
                 }
-                Ok(Self::Image(info))
+                check_image_file_name(&name, format).map_err(FrameError::InvalidPayload)?;
+                Ok(Self::Image(ImageFile { info, name, sha256 }))
             }
             _ => Err(FrameError::InvalidPayload("unknown result kind")),
         }
@@ -606,27 +664,90 @@ mod tests {
         assert!(DesktopRequest::decode(&p).is_err());
     }
 
+    fn sample_image() -> ImageFile {
+        ImageFile {
+            info: ImageInfo {
+                format: ImageFormat::Png,
+                width: 1280,
+                height: 520,
+                screen_width: 2736,
+                screen_height: 1111,
+                data_len: 12345,
+            },
+            name: image_file_name(&[0xab; IMAGE_ID_LEN], ImageFormat::Png),
+            sha256: [7; DIGEST_LEN],
+        }
+    }
+
     #[test]
     fn results_round_trip_and_validate() {
-        let info = ImageInfo {
-            format: ImageFormat::Png,
-            width: 1280,
-            height: 520,
-            screen_width: 2736,
-            screen_height: 1111,
-            data_len: 12345,
-        };
-        for r in [DesktopResult::Text("ok".into()), DesktopResult::Image(info)] {
+        let img = sample_image();
+        for r in [
+            DesktopResult::Text("ok".into()),
+            DesktopResult::Image(img.clone()),
+        ] {
             assert_eq!(DesktopResult::decode(&r.encode()).unwrap(), r);
         }
-        let too_big = DesktopResult::Image(ImageInfo {
-            data_len: MAX_IMAGE_BYTES + 1,
-            ..info
-        });
-        assert!(DesktopResult::decode(&too_big.encode()).is_err());
-        let no_size = DesktopResult::Image(ImageInfo { width: 0, ..info });
-        assert!(DesktopResult::decode(&no_size.encode()).is_err());
-        assert!(DesktopResult::decode(&[2, 0, 0, 0]).is_err());
+        let with = |f: &dyn Fn(&mut ImageFile)| {
+            let mut i = img.clone();
+            f(&mut i);
+            DesktopResult::decode(&DesktopResult::Image(i).encode())
+        };
+        assert!(with(&|i| i.info.data_len = MAX_IMAGE_BYTES + 1).is_err());
+        assert!(with(&|i| i.info.data_len = 0).is_err());
+        assert!(with(&|i| i.info.width = 0).is_err());
+        assert!(with(&|i| i.name = "../x.png".into()).is_err());
+        assert!(with(&|i| i.info.format = ImageFormat::Jpeg).is_err());
+        assert!(with(&|i| i.name = "a".repeat(MAX_IMAGE_NAME + 1)).is_err());
+        // Old in-band image result (kind 1), unknown kind, truncated hash.
+        let mut old = DesktopResult::Image(img.clone()).encode();
+        old[0] = 1;
+        assert!(DesktopResult::decode(&old).is_err());
+        assert!(DesktopResult::decode(&[3, 0, 0, 0]).is_err());
+        let full = DesktopResult::Image(img).encode();
+        assert!(DesktopResult::decode(&full[..4 + 4 + 20 + 10]).is_err());
+        let mut trailing = full.clone();
+        trailing.push(0);
+        assert!(DesktopResult::decode(&trailing).is_err());
+    }
+
+    #[test]
+    fn image_file_names() {
+        let id = [0x0f; IMAGE_ID_LEN];
+        let png = image_file_name(&id, ImageFormat::Png);
+        assert_eq!(png, format!("{}.png", "0f".repeat(IMAGE_ID_LEN)));
+        check_image_file_name(&png, ImageFormat::Png).unwrap();
+        let jpg = image_file_name(&id, ImageFormat::Jpeg);
+        assert!(jpg.ends_with(".jpg"));
+        check_image_file_name(&jpg, ImageFormat::Jpeg).unwrap();
+
+        let hex = "0f".repeat(IMAGE_ID_LEN);
+        let bad = [
+            String::new(),
+            hex.clone(),                                     // no extension
+            format!("{hex}.jpg"),                            // wrong extension for PNG
+            format!("{hex}.PNG"),                            // case
+            format!("{hex}.png."),                           // trailing dot
+            format!("{hex}.png "),                           // trailing space
+            format!("{hex}.png:stream"),                     // alternate data stream
+            format!("{hex}.tmp"),                            // temporary name
+            format!("{}.png", "0F".repeat(IMAGE_ID_LEN)),    // upper case hex
+            format!("{}.png", &hex[1..]),                    // too short
+            format!("{hex}0.png"),                           // too long
+            format!("..\\{}.png", &hex[3..]),                // separator
+            format!("{}/.png", &hex[1..]),                   // separator
+            format!("C:{}.png", &hex[2..]),                  // drive
+            format!("{}*.png", &hex[1..]),                   // wildcard
+            format!("{}.png", "g".repeat(2 * IMAGE_ID_LEN)), // not hex
+            "nul.png".into(),
+            "con".into(),
+        ];
+        for name in bad {
+            assert!(
+                check_image_file_name(&name, ImageFormat::Png).is_err(),
+                "{name:?} accepted"
+            );
+        }
     }
 
     #[test]

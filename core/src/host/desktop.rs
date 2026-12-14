@@ -10,11 +10,22 @@
 //! reconnect` restores it).
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_SHARING_VIOLATION, GENERIC_READ, HWND, INVALID_HANDLE_VALUE, LPARAM,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -29,7 +40,8 @@ use super::client::{
 };
 use super::sandbox::{self, GUEST_AGENT_EXE, GUEST_RX_DIR, GUEST_TX_DIR};
 use crate::protocol::desktop::{
-    DesktopRequest, DesktopResult, ImageFormat, ImageInfo, MAX_IMAGE_BYTES,
+    DesktopRequest, DesktopResult, ImageFile, ImageFormat, ImageInfo, MAX_IMAGE_BYTES, SHOTS_DIR,
+    check_image_file_name,
 };
 use crate::protocol::{ErrorCode, ErrorPayload, Frame, MessageType, ReadError, SESSION_STREAM};
 use crate::transport::PollConfig;
@@ -44,6 +56,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// `wsb exec --run-as ExistingLogin` fails until the user session exists.
 const LOGON_TIMEOUT: Duration = Duration::from_secs(120);
 const DESKTOP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Wait for an announced screenshot file to open. The agent renames it
+/// before sending the result and guest writes show on the host within
+/// milliseconds (spike #4): this only absorbs a slow disk.
+const IMAGE_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------
 // Remote desktop client (host process)
@@ -244,14 +260,12 @@ pub enum Reply {
     Image(ImageInfo, Vec<u8>),
 }
 
-/// Send one request and wait for its result. Image bytes arrive in
-/// `DesktopData` frames before the final `DesktopResult`; everything is
-/// bounded and checked (size, declared length, image signature).
+/// Send one request and wait for its result. A screenshot result names a
+/// file in `rx\shots\`, read and removed by [`take_image_file`].
 pub fn request(ch: &mut HostChannel, req: &DesktopRequest) -> Result<Reply, String> {
     let sid = ch.alloc_stream()?;
     ch.send(&Frame::new(MessageType::DesktopRequest, sid, req.encode()))?;
     let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let mut data: Vec<u8> = Vec::new();
     let result = loop {
         let f = match ch
             .frames
@@ -292,29 +306,13 @@ pub fn request(ch: &mut HostChannel, req: &DesktopRequest) -> Result<Reply, Stri
             continue; // another client's request
         }
         match f.msg_type {
-            MessageType::DesktopData => {
-                if data.len() + f.payload.len() > MAX_IMAGE_BYTES as usize {
-                    break Err(format!("image larger than {MAX_IMAGE_BYTES} bytes"));
-                }
-                data.extend_from_slice(&f.payload);
-            }
             MessageType::DesktopResult => match DesktopResult::decode(&f.payload) {
-                Ok(DesktopResult::Text(t)) if data.is_empty() => break Ok(Reply::Text(t)),
-                Ok(DesktopResult::Text(_)) => {
-                    break Err("unexpected data before a text result".into());
-                }
-                Ok(DesktopResult::Image(info)) => {
-                    if info.data_len as usize != data.len() {
-                        break Err(format!(
-                            "image size mismatch: announced {}, received {}",
-                            info.data_len,
-                            data.len()
-                        ));
-                    }
-                    if !info.format.matches(&data) {
-                        break Err(format!("received data is not a {:?} image", info.format));
-                    }
-                    break Ok(Reply::Image(info, std::mem::take(&mut data)));
+                Ok(DesktopResult::Text(t)) => break Ok(Reply::Text(t)),
+                Ok(DesktopResult::Image(file)) => {
+                    let shots = ch.state.layout().rx_dir().join(SHOTS_DIR);
+                    break take_image_file(&shots, &file)
+                        .map(|data| Reply::Image(file.info, data))
+                        .map_err(|e| format!("screenshot file {}: {e}", file.name));
                 }
                 Err(e) => break Err(format!("bad desktop result: {e}")),
             },
@@ -330,6 +328,160 @@ pub fn request(ch: &mut HostChannel, req: &DesktopRequest) -> Result<Reply, Stri
     };
     ch.save_checkpoint();
     result
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot files
+// ---------------------------------------------------------------------------
+
+/// Read and remove the screenshot file announced in `file`, in the folder
+/// `shots` (`rx\shots\` of the session, written by the sandbox).
+///
+/// The sandbox controls everything in that folder, so nothing is trusted:
+/// - the name must be one the agent can produce (hex id and extension);
+/// - `shots` itself must be a plain directory, not a link or junction, and
+///   is kept from being renamed or replaced while the file is handled;
+/// - the file is opened without following a reparse point, must be a plain
+///   file with a single link and exactly the announced size (at most
+///   [`MAX_IMAGE_BYTES`]), and nobody else can write or delete it while it
+///   is open;
+/// - its content must have the announced SHA-256 and the signature of the
+///   announced format.
+///
+/// The file is then deleted through the same handle (never by path, never
+/// recursively), whether the checks passed or not: a rejected file does not
+/// stay in `rx\` either. Nothing else in `shots` is ever opened.
+pub fn take_image_file(shots: &Path, file: &ImageFile) -> Result<Vec<u8>, String> {
+    let info = &file.info;
+    check_image_file_name(&file.name, info.format)?;
+    if info.data_len == 0 || info.data_len > MAX_IMAGE_BYTES {
+        return Err(format!("bad announced size {}", info.data_len));
+    }
+    let _pin = pin_plain_dir(shots).map_err(|e| format!("{}: {e}", shots.display()))?;
+    let path = shots.join(&file.name);
+    let f = open_announced(&path).map_err(|e| format!("cannot open: {e}"))?;
+    let checked = check_and_read(&f, file);
+    let removed = delete_open_file(&f);
+    drop(f);
+    let data = checked?;
+    if let Err(e) = removed {
+        // The image is valid; the file only counts against the disk guard
+        // until the session is stopped and its folder removed.
+        eprintln!("wsb-bridge: cannot remove {}: {e}", path.display());
+    }
+    Ok(data)
+}
+
+fn check_and_read(f: &fs::File, file: &ImageFile) -> Result<Vec<u8>, String> {
+    let info = &file.info;
+    let meta = win::file_info(f).map_err(|e| e.to_string())?;
+    if meta.is_reparse_point() || meta.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err("not a plain file".into());
+    }
+    if meta.links != 1 {
+        return Err(format!("{} hard links", meta.links));
+    }
+    if meta.size != info.data_len as u64 {
+        return Err(format!(
+            "size {} differs from the announced {}",
+            meta.size, info.data_len
+        ));
+    }
+    let mut data = Vec::with_capacity(info.data_len as usize);
+    f.take(info.data_len as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("read: {e}"))?;
+    if data.len() != info.data_len as usize {
+        return Err(format!(
+            "read {} bytes, announced {}",
+            data.len(),
+            info.data_len
+        ));
+    }
+    if !info.format.matches(&data) {
+        return Err(format!("not a {:?} image", info.format));
+    }
+    if crate::sha256::digest(&data) != file.sha256 {
+        return Err("SHA-256 differs from the announced one".into());
+    }
+    Ok(data)
+}
+
+/// Open `path` as a plain directory without following a final reparse
+/// point, and keep it from being renamed, replaced or deleted while the
+/// handle is open (no `FILE_SHARE_DELETE`).
+fn pin_plain_dir(path: &Path) -> io::Result<fs::File> {
+    let f = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let meta = win::file_info(&f)?;
+    if meta.is_reparse_point() || meta.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(io::Error::other("not a plain directory"));
+    }
+    Ok(f)
+}
+
+/// Open an announced file for reading and deletion, without following a
+/// reparse point; others may only read it while it is open. Retried while
+/// it is not visible yet or still held by the writer.
+fn open_announced(path: &Path) -> io::Result<fs::File> {
+    let until = Instant::now() + IMAGE_OPEN_TIMEOUT;
+    loop {
+        let r = fs::OpenOptions::new()
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path);
+        match r {
+            Err(e)
+                if (e.kind() == io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
+                    && Instant::now() < until =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Delete the file behind an open handle (opened with `DELETE` access): the
+/// file that was checked, whatever its path points to by now. A read-only
+/// attribute, which the sandbox can set, does not prevent it.
+fn delete_open_file(f: &fs::File) -> io::Result<()> {
+    let h = f.as_raw_handle();
+    let ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            h,
+            FileDispositionInfoEx,
+            &ex as *const _ as *const _,
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    // File systems without the extended class: plain delete-on-close.
+    let plain = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            h,
+            FileDispositionInfo,
+            &plain as *const _ as *const _,
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn open_channel() -> Result<HostChannel, String> {
