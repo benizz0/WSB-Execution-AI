@@ -96,7 +96,8 @@ function Appended([string]$Path) {
 }
 function DesktopSwitches([string]$Root) {
     $log = Get-Content -Raw -ErrorAction SilentlyContinue (Join-Path $Root 'rx\desktop.log')
-    @([regex]::Matches("$log", 'switched to segment (\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
+    # The desktop agent logs "switched to transport segment N".
+    @([regex]::Matches("$log", 'switched to (?:transport )?segment (\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
 }
 
 # 1. Before: the POC build.

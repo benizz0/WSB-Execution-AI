@@ -125,14 +125,16 @@ function PngSize([string]$Path) {
     "${w}x${h}"
 }
 # Display mode and applied DPI inside the sandbox (read as SYSTEM).
-$GuestDisplay = @'
-$m = Get-CimInstance Win32_VideoController | Where-Object { $_.CurrentHorizontalResolution } | Select-Object -First 1
-"mode: {0}x{1}" -f $m.CurrentHorizontalResolution, $m.CurrentVerticalResolution
+# exec hands it to powershell.exe -Command, which drops double quotes:
+# single quotes only, joined into one line.
+$GuestDisplay = (@'
+$m = Get-CimInstance Win32_VideoController | Where-Object { $_.CurrentHorizontalResolution } | Select-Object -First 1;
+'mode: {0}x{1}' -f $m.CurrentHorizontalResolution, $m.CurrentVerticalResolution;
 Get-ChildItem Registry::HKEY_USERS | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object {
-    $d = (Get-ItemProperty "Registry::$($_.Name)\Control Panel\Desktop\WindowMetrics" -ErrorAction SilentlyContinue).AppliedDPI
-    if ($d) { "dpi: $d" }
+    $d = (Get-ItemProperty ('Registry::' + $_.Name + '\Control Panel\Desktop\WindowMetrics') -ErrorAction SilentlyContinue).AppliedDPI;
+    if ($d) { 'dpi: ' + $d }
 }
-'@
+'@ -split "`r?`n" | ForEach-Object { $_.Trim() }) -join ' '
 
 function Test-Pass([int]$Pass) {
     "=== pass $Pass"
