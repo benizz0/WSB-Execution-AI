@@ -30,6 +30,11 @@ pub const MAX_ERROR_MESSAGE: usize = 4096;
 pub enum MessageType {
     Hello = 0x01,
     Heartbeat = 0x02,
+    /// Session stream, both directions: switch to the next transport
+    /// segment (see [`Rotate`]).
+    Rotate = 0x03,
+    /// Session stream, agent -> host: please start the next segment.
+    RotateRequest = 0x04,
 
     Exec = 0x10,
     Stdin = 0x11,
@@ -53,6 +58,8 @@ impl MessageType {
         Some(match value {
             0x01 => Self::Hello,
             0x02 => Self::Heartbeat,
+            0x03 => Self::Rotate,
+            0x04 => Self::RotateRequest,
             0x10 => Self::Exec,
             0x11 => Self::Stdin,
             0x12 => Self::Stdout,
@@ -268,6 +275,11 @@ impl<'a> PayloadReader<'a> {
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    pub fn u64(&mut self) -> Result<u64, FrameError> {
+        let b = self.bytes(8)?;
+        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+    }
+
     pub fn i32(&mut self) -> Result<i32, FrameError> {
         Ok(self.u32()? as i32)
     }
@@ -366,6 +378,37 @@ pub fn negotiate_version(peer_min: u8, peer_max: u8) -> Option<u8> {
     let lo = peer_min.max(MIN_SUPPORTED_VERSION);
     let hi = peer_max.min(MAX_SUPPORTED_VERSION);
     (lo <= hi).then_some(hi)
+}
+
+/// Payload of `Rotate` and `RotateRequest`: the number of the segment to
+/// switch to. Segments are numbered from 0 (the files created by `start`)
+/// and each rotation moves to the next number, never back.
+///
+/// * host -> agent `Rotate(n)`: last frame of the host-to-guest file of
+///   segment n-1; the next frames are in the files of segment n.
+/// * agent -> host `Rotate(n)`: last frame of the guest-to-host file of
+///   segment n-1, written once the agent has switched.
+/// * agent -> host `RotateRequest(n)`: the guest-to-host file of segment
+///   n-1 is half full; the host may ignore a request it has already served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rotate {
+    pub segment: u64,
+}
+
+impl Rotate {
+    pub fn encode(&self) -> Vec<u8> {
+        self.segment.to_le_bytes().to_vec()
+    }
+
+    pub fn decode(p: &[u8]) -> Result<Self, FrameError> {
+        let mut r = PayloadReader::new(p);
+        let segment = r.u64()?;
+        r.finish()?;
+        if segment == 0 {
+            return Err(FrameError::InvalidPayload("rotation to segment 0"));
+        }
+        Ok(Self { segment })
+    }
 }
 
 #[repr(u8)]
@@ -502,6 +545,7 @@ pub enum ErrorCode {
     DuplicateStream = 7,
     StdinOverflow = 8,
     DesktopFailed = 9,
+    RotationFailed = 10,
     Other = 0xFFFF,
 }
 
@@ -517,6 +561,7 @@ impl ErrorCode {
             7 => Self::DuplicateStream,
             8 => Self::StdinOverflow,
             9 => Self::DesktopFailed,
+            10 => Self::RotationFailed,
             _ => Self::Other,
         }
     }

@@ -11,6 +11,8 @@ fn round_trip_all_types() {
     let types = [
         MessageType::Hello,
         MessageType::Heartbeat,
+        MessageType::Rotate,
+        MessageType::RotateRequest,
         MessageType::Exec,
         MessageType::Stdin,
         MessageType::Stdout,
@@ -209,4 +211,21 @@ fn exit_and_error_round_trip() {
     assert!(ExitStatus::decode(&[0, 0, 0, 0, 99]).is_err());
     let p = ErrorPayload::new(ErrorCode::TransportLimit, "full");
     assert_eq!(ErrorPayload::decode(&p.encode()).unwrap(), p);
+}
+
+#[test]
+fn rotate_round_trip_and_validation() {
+    let r = Rotate { segment: 3 };
+    let p = r.encode();
+    assert_eq!(p, 3u64.to_le_bytes());
+    assert_eq!(Rotate::decode(&p).unwrap(), r);
+    // Segment 0 is the first pair: nothing ever rotates back to it.
+    assert!(Rotate::decode(&0u64.to_le_bytes()).is_err());
+    assert!(Rotate::decode(&[1, 0, 0]).is_err());
+    let mut long = p.clone();
+    long.push(0);
+    assert!(Rotate::decode(&long).is_err());
+    assert_eq!(ErrorCode::from_u16(10), ErrorCode::RotationFailed);
+    assert_eq!(MessageType::from_u8(0x03), Some(MessageType::Rotate));
+    assert_eq!(MessageType::from_u8(0x04), Some(MessageType::RotateRequest));
 }

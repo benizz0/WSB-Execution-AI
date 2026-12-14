@@ -1,5 +1,5 @@
-# Runs the sandbox scripts (acceptance, robustness, desktop, put) one after
-# the other and archives their full output as reference files under
+# Runs the sandbox scripts (acceptance, robustness, desktop, put, rotation)
+# one after the other and archives their full output as reference files under
 # tests\sandbox\reference\<date>\, each with a header (date, git commit,
 # build id, Windows and PowerShell versions) and the PASS/FAIL counts.
 # The user profile path is replaced by %USERPROFILE% in the outputs.
@@ -31,7 +31,7 @@ $build = (& $Exe --version)
 $ps = "Windows PowerShell $((powershell.exe -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'))"
 
 $summary = @()
-foreach ($name in 'acceptance', 'robustness', 'desktop', 'put') {
+foreach ($name in 'acceptance', 'robustness', 'desktop', 'put', 'rotation') {
     $script = Join-Path $PSScriptRoot "$name.ps1"
     $scriptArgs = if ($name -eq 'desktop') { @('-Bin', $Exe, '-OutDir', $shots) } else { @('-Exe', $Exe) }
     Write-Host "=== running $name.ps1"

@@ -8,7 +8,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use wsb_core::host::client::{
-    ChannelKind, DesktopState, HostChannel, SessionMode, SessionState, wait_handshake,
+    ChannelKind, DesktopState, HostChannel, SessionMode, SessionState, transport_usage,
+    wait_handshake,
 };
 use wsb_core::host::desktop::{Reply, request};
 use wsb_core::host::sandbox::{SandboxOptions, SessionLayout};
@@ -312,4 +313,47 @@ fn invalid_requests_get_errors_and_agent_survives() {
         assert!(Instant::now() < until, "desktop agent did not exit");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn requests_go_on_through_transport_rotations() {
+    // 64 KiB files: a few hundred short results fill several segments.
+    const SMALL: u64 = 64 * 1024;
+    let a = start_agent_with("rotate", 800, SMALL);
+    let mut ch = channel(&a);
+    let mut total = 0u64;
+    let mut n = 0;
+    while total < 5 * SMALL {
+        let info = text(request(&mut ch, &DesktopRequest::Info).unwrap());
+        assert!(info.contains("logical: "), "{info}");
+        total += info.len() as u64;
+        n += 1;
+    }
+    let usage = transport_usage(&a.state, ChannelKind::Desktop);
+    let segment = usage.segment.unwrap();
+    eprintln!("{n} requests, {total} bytes of results, segment {segment}");
+    assert!(segment >= 4, "segment {segment}");
+    // A new client of the same channel works in the current segment.
+    drop(ch);
+    let mut ch = channel(&a);
+    let info = text(request(&mut ch, &DesktopRequest::Info).unwrap());
+    assert!(info.contains("logical: "));
+    let log = std::fs::read_to_string(a.state.layout().desktop_log()).unwrap_or_default();
+    for k in 1..=segment {
+        let line = format!("switched to transport segment {k}\n");
+        assert_eq!(log.matches(&line).count(), 1, "{line}{log}");
+    }
+    // Left segments are deleted.
+    let layout = a.state.layout();
+    let mut files = Vec::new();
+    for d in [layout.tx_dir(), layout.rx_dir()] {
+        for e in std::fs::read_dir(d).unwrap() {
+            let name = e.unwrap().file_name().to_string_lossy().into_owned();
+            if name.starts_with("desktop.") && name.ends_with(".bin") {
+                files.push(name);
+            }
+        }
+    }
+    assert!(files.len() <= 4, "{files:?}");
+    assert!(!files.iter().any(|f| f == "desktop.bin"), "{files:?}");
 }

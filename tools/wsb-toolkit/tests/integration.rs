@@ -307,18 +307,127 @@ fn client_crash_kills_remote_process() {
     assert_eq!(code(&s.exec(&["exit 3"])), 3);
 }
 
+/// Transport files of the session in `tx` and `rx` (`stream.bin`,
+/// `stream.N.bin`).
+fn segment_files(root: &Path) -> Vec<String> {
+    let mut v = Vec::new();
+    for d in ["tx", "rx"] {
+        for e in std::fs::read_dir(root.join(d)).unwrap() {
+            let name = e.unwrap().file_name().to_string_lossy().into_owned();
+            if name.starts_with("stream.") && name.ends_with(".bin") {
+                v.push(format!("{d}\\{name}"));
+            }
+        }
+    }
+    v
+}
+
+fn count(log: &str, what: &str) -> usize {
+    log.matches(what).count()
+}
+
 #[test]
-fn transport_limit_stops_cleanly() {
-    let s = Session::start("limit", &["--max-file-size", "65536"]);
+fn large_output_rotates_transport_segments() {
+    // 64 KiB files: 300 000 bytes of output need several segments.
+    let s = Session::start("rotate", &["--max-file-size", "65536"]);
     let o = s.exec(&[
         "--shell",
         "powershell",
         "[Console]::Out.Write('y' * 300000)",
     ]);
-    assert_eq!(code(&o), 125, "{}", text(&o.stderr));
-    assert!(text(&o.stderr).contains("limit"), "{}", text(&o.stderr));
-    // Received data never exceeds the configured file size.
-    assert!(o.stdout.len() < 65536);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(o.stdout.len(), 300_000);
+    assert!(o.stdout.iter().all(|&b| b == b'y'));
+    // The session goes on in the last segment.
+    assert_eq!(code(&s.exec(&["exit 4"])), 4);
+    let st = cmd(&s.home).arg("status").output().unwrap();
+    assert_eq!(code(&st), 0, "{}", text(&st.stderr));
+    let segment: u64 = text(&st.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("transport: segment "))
+        .and_then(|l| l.split(',').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no segment in {}", text(&st.stdout)));
+    assert!(segment >= 4, "segment {segment}");
+    // Both directions went through every segment, in order, from 1 (the
+    // agent logs the last switch right after the status read it).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let wanted = |n: u64| {
+        [
+            format!("guest-to-host switched to segment {n}\n"),
+            format!("host-to-guest switched to segment {n}\n"),
+        ]
+    };
+    while !wanted(segment).iter().all(|w| s.agent_log().contains(w)) {
+        assert!(Instant::now() < deadline, "{}", s.agent_log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let log = s.agent_log();
+    for n in 1..=segment {
+        for w in wanted(n) {
+            assert_eq!(count(&log, &w), 1, "{w}{log}");
+        }
+    }
+    assert!(
+        !log.contains(&format!("switched to segment {}\n", segment + 1)),
+        "{log}"
+    );
+    // Left segments are deleted: the current pair, and at most the one
+    // just left (deleted when a reader passes its end).
+    let files = segment_files(&s.root);
+    assert!(files.len() <= 4, "{files:?}");
+    assert!(!files.iter().any(|f| f == "rx\\stream.bin"), "{files:?}");
+}
+
+#[test]
+fn large_input_rotates_host_to_guest_segments() {
+    let s = Session::start("rotate-in", &["--max-file-size", "65536"]);
+    let mut c = s.spawn_exec(
+        &[
+            "--stdin",
+            "--shell",
+            "powershell",
+            "$n=0; while(($l=[Console]::In.ReadLine()) -ne $null){$n+=$l.Length}; $n",
+        ],
+        Stdio::piped(),
+    );
+    let input = std::thread::spawn({
+        let mut i = c.stdin.take().unwrap();
+        move || {
+            let line = format!("{}\r\n", "z".repeat(998));
+            for _ in 0..300 {
+                i.write_all(line.as_bytes()).unwrap();
+            }
+        }
+    });
+    let o = wait_output(c, Duration::from_secs(120));
+    input.join().unwrap();
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout).trim(), "299400");
+    let log = s.agent_log();
+    assert!(
+        count(&log, "host-to-guest switched to segment") >= 3,
+        "{log}"
+    );
+}
+
+#[test]
+fn concurrent_clients_follow_rotations() {
+    let s = Session::start("rotate-many", &["--max-file-size", "65536"]);
+    let children: Vec<_> = (0..4)
+        .map(|i| {
+            let script = format!("[Console]::Out.Write('{i}' * 100000)");
+            s.spawn_exec(&["--shell", "powershell", &script], Stdio::null())
+        })
+        .collect();
+    for (i, c) in children.into_iter().enumerate() {
+        let o = wait_output(c, Duration::from_secs(120));
+        assert_eq!(code(&o), 0, "client {i}: {}", text(&o.stderr));
+        assert_eq!(o.stdout.len(), 100_000, "client {i}");
+        let digit = b'0' + i as u8;
+        assert!(o.stdout.iter().all(|&b| b == digit), "client {i}");
+    }
+    assert!(count(&s.agent_log(), "guest-to-host switched to segment") >= 4);
 }
 
 #[test]
