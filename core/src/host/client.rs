@@ -1448,20 +1448,6 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
             state.agent_pid = hello.pid;
             state.agent_info = hello.info.clone();
             state.save(&home).map_err(|e| e.to_string())?;
-            if launches.len() > 1 {
-                // The cause of #50 is still unknown: what became of the
-                // first agent is in agent.log, deleted at the next stop.
-                match keep_start_logs(&home, &state, StartOutcome::Relaunched, &launches) {
-                    Ok(dir) => eprintln!(
-                        "wsb-bridge: the agent answered after {} launches; logs kept in {}",
-                        launches.len(),
-                        dir.display()
-                    ),
-                    Err(k) => {
-                        eprintln!("wsb-bridge: cannot keep the logs of the relaunched start: {k}")
-                    }
-                }
-            }
             let desktop = if state.desktop.is_some() {
                 Some(super::desktop::bring_up(&home, &mut state)?)
             } else {
@@ -1482,6 +1468,22 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
         });
     match ready {
         Ok((hello, desktop)) => {
+            if launches.len() > 1 {
+                // The cause of #50 is still unknown: what became of the
+                // first agent is in agent.log, deleted at the next stop.
+                // Kept only once the whole start succeeded: a later failure
+                // keeps its own report, launches included.
+                match keep_start_logs(&home, &state, StartOutcome::Relaunched, &launches) {
+                    Ok(dir) => eprintln!(
+                        "wsb-bridge: the agent answered after {} launches; logs kept in {}",
+                        launches.len(),
+                        dir.display()
+                    ),
+                    Err(k) => {
+                        eprintln!("wsb-bridge: cannot keep the logs of the relaunched start: {k}")
+                    }
+                }
+            }
             println!("session: {}", layout.root.display());
             match state.mode {
                 SessionMode::Wsb => println!("sandbox id: {}", state.sandbox_id),
@@ -1720,7 +1722,8 @@ enum StartOutcome<'a> {
 /// again, into `<home>\failed-starts\<session>\` (#50): `start.txt` (the
 /// outcome, each launch of the agent by `wsb exec`) and the end of each
 /// agent log. A failed start is copied before the cleanup deletes the
-/// session folder, a relaunched one before a stop does. Only the last
+/// session folder, a relaunched one once the whole start succeeded (before
+/// a stop deletes it). Only the last
 /// [`MAX_FAILED_STARTS`] are kept.
 fn keep_start_logs(
     home: &Path,
