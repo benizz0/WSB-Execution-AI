@@ -451,8 +451,45 @@ impl std::fmt::Display for ExecOutput {
         write!(f, "wsb exec succeeded after {} run(s)", self.attempts)?;
         match self.stdout.trim() {
             "" => write!(f, ", no output"),
-            out => write!(f, ", output: {out}"),
+            out => write!(
+                f,
+                ", output: {}",
+                out.split_whitespace().collect::<Vec<_>>().join(" ")
+            ),
         }
+    }
+}
+
+impl ExecOutput {
+    /// Exit code of the command run in the sandbox: the `ExitCode` field of
+    /// the `--raw` JSON output (`wsb.exe` itself exits with 0 whatever it
+    /// is).
+    pub fn exit_code(&self) -> Option<i64> {
+        let rest = &self.stdout[self.stdout.find("\"ExitCode\"")? + "\"ExitCode\"".len()..];
+        let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+        let end = rest
+            .char_indices()
+            .find(|&(i, c)| !(c.is_ascii_digit() || (i == 0 && c == '-')))
+            .map_or(rest.len(), |(i, _)| i);
+        rest[..end].parse().ok()
+    }
+}
+
+/// Exit code of a launch command whose probe file was not visible in the
+/// guest (see [`spawn_command`]).
+pub const PROBE_MISSING: i64 = 3;
+
+/// The `cmd.exe` line that starts `program args` detached. With a `probe`
+/// path, it first checks that the file is visible in the guest and, if not,
+/// exits with [`PROBE_MISSING`] once the program is started: the program
+/// is started either way, the exit code only tells what the guest saw.
+pub fn spawn_command(program: &str, args: &str, probe: Option<&str>) -> String {
+    let start = format!("start \"\" /b \"{program}\" {args}");
+    match probe {
+        None => format!("cmd.exe /d /c {start}"),
+        Some(p) => format!(
+            "cmd.exe /d /c if exist \"{p}\" ({start}) else ({start} & exit {PROBE_MISSING})"
+        ),
     }
 }
 
@@ -487,22 +524,29 @@ pub fn wsb_exec_output(
 /// Start `program args` detached inside the sandbox (`wsb exec` waits for
 /// the process it starts, `start /b` returns immediately).
 pub fn wsb_spawn_detached(id: &str, program: &str, args: &str) -> Result<(), String> {
-    wsb_spawn_detached_output(id, program, args, SPAWN_RETRY_FOR).map(|_| ())
+    wsb_spawn_detached_output(id, program, args, None, SPAWN_RETRY_FOR).map(|_| ())
 }
 
 /// How long [`wsb_spawn_detached`] retries `wsb exec` while the guest boots.
 pub const SPAWN_RETRY_FOR: Duration = Duration::from_secs(60);
 
 /// [`wsb_spawn_detached`], keeping the output of `wsb exec`, with `wsb exec`
-/// retried for `retry_for` (run once at least).
+/// retried for `retry_for` (run once at least). With a `probe` path, the
+/// exit code tells whether that file was visible in the guest at the launch
+/// (see [`spawn_command`]).
 pub fn wsb_spawn_detached_output(
     id: &str,
     program: &str,
     args: &str,
+    probe: Option<&str>,
     retry_for: Duration,
 ) -> Result<ExecOutput, String> {
-    let cmd = format!("cmd.exe /d /c start \"\" /b \"{program}\" {args}");
-    wsb_exec_output(id, "System", &cmd, retry_for)
+    wsb_exec_output(
+        id,
+        "System",
+        &spawn_command(program, args, probe),
+        retry_for,
+    )
 }
 
 /// `wsb connect --id <id>`: open the remote desktop client of the sandbox
@@ -1076,11 +1120,38 @@ mod tests {
         );
         let said = ExecOutput {
             attempts: 3,
-            stdout: "{\"ExitCode\": 0}\r\n".into(),
+            stdout: "{\r\n  \"ExitCode\": 0\r\n}\r\n".into(),
         };
         assert_eq!(
             said.to_string(),
-            "wsb exec succeeded after 3 run(s), output: {\"ExitCode\": 0}"
+            "wsb exec succeeded after 3 run(s), output: { \"ExitCode\": 0 }"
+        );
+        assert_eq!(said.exit_code(), Some(0));
+        assert_eq!(quiet.exit_code(), None);
+        let code = |s: &str| {
+            ExecOutput {
+                attempts: 1,
+                stdout: s.into(),
+            }
+            .exit_code()
+        };
+        assert_eq!(code("{\"ExitCode\" : 3}"), Some(PROBE_MISSING));
+        assert_eq!(code("{\"ExitCode\": -1073741510}"), Some(-1073741510));
+        assert_eq!(code("{\"ExitCode\": \"x\"}"), None);
+        assert_eq!(code("{\"ExitCode\"}"), None);
+    }
+
+    #[test]
+    fn spawn_command_probes_without_skipping_the_launch() {
+        assert_eq!(
+            spawn_command(r"C:\a\p.exe", "x --y", None),
+            r#"cmd.exe /d /c start "" /b "C:\a\p.exe" x --y"#
+        );
+        // The form checked against wsb.exe: ExitCode 3 when the file is
+        // missing, 0 when it is there, the program started in both cases.
+        assert_eq!(
+            spawn_command(r"C:\a\p.exe", "x", Some(r"C:\b\s.bin")),
+            r#"cmd.exe /d /c if exist "C:\b\s.bin" (start "" /b "C:\a\p.exe" x) else (start "" /b "C:\a\p.exe" x & exit 3)"#
         );
     }
 
