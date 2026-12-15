@@ -1429,7 +1429,7 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
     })();
 
     // One line per launch of the agent by `wsb exec`, kept with the logs
-    // of a failed start.
+    // of a failed start or of one that needed a relaunch.
     let mut launches: Vec<String> = Vec::new();
     let ready = launched
         .and_then(|first| match first {
@@ -1448,6 +1448,20 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
             state.agent_pid = hello.pid;
             state.agent_info = hello.info.clone();
             state.save(&home).map_err(|e| e.to_string())?;
+            if launches.len() > 1 {
+                // The cause of #50 is still unknown: what became of the
+                // first agent is in agent.log, deleted at the next stop.
+                match keep_start_logs(&home, &state, StartOutcome::Relaunched, &launches) {
+                    Ok(dir) => eprintln!(
+                        "wsb-bridge: the agent answered after {} launches; logs kept in {}",
+                        launches.len(),
+                        dir.display()
+                    ),
+                    Err(k) => {
+                        eprintln!("wsb-bridge: cannot keep the logs of the relaunched start: {k}")
+                    }
+                }
+            }
             let desktop = if state.desktop.is_some() {
                 Some(super::desktop::bring_up(&home, &mut state)?)
             } else {
@@ -1509,7 +1523,7 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                 }
             }
             // The cleanup deletes the session folder, logs included.
-            match keep_failed_start(&home, &state, &e, &launches) {
+            match keep_start_logs(&home, &state, StartOutcome::Failed(&e), &launches) {
                 Ok(dir) => eprintln!(
                     "wsb-bridge: logs of the failed start kept in {}",
                     dir.display()
@@ -1659,11 +1673,12 @@ fn wait_wsb_agent(
     }
 }
 
-/// Folder of the bridge home that keeps the logs of the last failed starts.
+/// Folder of the bridge home that keeps the logs of the last failed starts,
+/// and of the last starts that needed the agent launched again.
 pub const FAILED_STARTS_DIR: &str = "failed-starts";
-/// Failed starts kept in [`FAILED_STARTS_DIR`]; the oldest are removed.
+/// Starts kept in [`FAILED_STARTS_DIR`]; the oldest are removed.
 const MAX_FAILED_STARTS: usize = 10;
-/// Bytes kept from the end of each agent log of a failed start.
+/// Bytes kept from the end of each agent log of a kept start.
 const MAX_KEPT_LOG: u64 = 64 * 1024;
 
 /// The last `max` bytes of a log the sandbox wrote in `rx\`, and its size.
@@ -1692,15 +1707,25 @@ fn is_plain_dir(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Copy what explains a failed start into
-/// `<home>\failed-starts\<session>\` before the cleanup deletes the session
-/// folder (#50): `start.txt` (the error, each launch of the agent by
-/// `wsb exec`) and the end of each agent log. Only the last
-/// [`MAX_FAILED_STARTS`] failed starts are kept.
-fn keep_failed_start(
+/// Why the logs of a start are kept.
+#[derive(Debug, Clone, Copy)]
+enum StartOutcome<'a> {
+    /// The start failed with this error.
+    Failed(&'a str),
+    /// The agent answered, but only after a relaunch.
+    Relaunched,
+}
+
+/// Copy what explains a failed start, or one that needed the agent launched
+/// again, into `<home>\failed-starts\<session>\` (#50): `start.txt` (the
+/// outcome, each launch of the agent by `wsb exec`) and the end of each
+/// agent log. A failed start is copied before the cleanup deletes the
+/// session folder, a relaunched one before a stop does. Only the last
+/// [`MAX_FAILED_STARTS`] are kept.
+fn keep_start_logs(
     home: &Path,
     st: &SessionState,
-    error: &str,
+    outcome: StartOutcome<'_>,
     launches: &[String],
 ) -> io::Result<PathBuf> {
     let dir = home.join(FAILED_STARTS_DIR);
@@ -1724,10 +1749,20 @@ fn keep_failed_start(
     let dest = dir.join(name);
     fs::create_dir(&dest)?;
 
-    let mut report = format!(
-        "# failed start of {}\nerror: {}\nmode: {}\nsandbox id: {}\nhost build: {}\n",
-        layout.root.display(),
-        sanitize_line(error),
+    let mut report = match outcome {
+        StartOutcome::Failed(error) => format!(
+            "# failed start of {}\nerror: {}\n",
+            layout.root.display(),
+            sanitize_line(error)
+        ),
+        StartOutcome::Relaunched => format!(
+            "# start of {}\noutcome: the agent answered after {} launches\n",
+            layout.root.display(),
+            launches.len()
+        ),
+    };
+    report.push_str(&format!(
+        "mode: {}\nsandbox id: {}\nhost build: {}\n",
         st.mode.as_str(),
         if st.sandbox_id.is_empty() {
             "-"
@@ -1735,7 +1770,7 @@ fn keep_failed_start(
             &st.sandbox_id
         },
         crate::BUILD_ID
-    );
+    ));
     for l in launches {
         report.push_str(&sanitize_line(l));
         report.push('\n');
@@ -2586,7 +2621,13 @@ mod tests {
         }
 
         let launches = vec!["launch 1: wsb exec succeeded after 1 run(s), no output".to_string()];
-        let dest = keep_failed_start(&home, &st, "agent did not answer\x1b[2J", &launches).unwrap();
+        let dest = keep_start_logs(
+            &home,
+            &st,
+            StartOutcome::Failed("agent did not answer\x1b[2J"),
+            &launches,
+        )
+        .unwrap();
         assert_eq!(dest, kept_dir.join("s-2000000000-1-0"));
         let report = fs::read_to_string(dest.join("start.txt")).unwrap();
         assert!(
@@ -2616,10 +2657,48 @@ mod tests {
         // No log at all: the agent never wrote one.
         let mut st2 = state(&home.join("sessions").join("s-2000000001-1-0"), 1);
         st2.mode = SessionMode::Wsb;
-        let dest2 = keep_failed_start(&home, &st2, "x", &[]).unwrap();
+        let dest2 = keep_start_logs(&home, &st2, StartOutcome::Failed("x"), &[]).unwrap();
         let report2 = fs::read_to_string(dest2.join("start.txt")).unwrap();
         assert!(report2.contains("agent.log: absent"), "{report2}");
         assert!(report2.contains("sandbox id: -"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn relaunched_start_keeps_its_logs() {
+        let home = std::env::temp_dir().join(format!("wsbb-relaunched-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let mut st = state(&home.join("sessions").join("s-2000000002-1-0"), 1);
+        st.mode = SessionMode::Wsb;
+        st.sandbox_id = "e8aa91d4-9a58-4fc6-8bf4-c8c7e922b302".into();
+        let l = st.layout();
+        fs::create_dir_all(l.rx_dir()).unwrap();
+        // The second agent appends to the log of the first one.
+        fs::write(
+            l.agent_log(),
+            b"agent[10]: agent starting\nagent[20]: agent starting\nagent[20]: handshake done\n",
+        )
+        .unwrap();
+        let launches = vec![
+            "launch 1: wsb exec succeeded after 1 run(s), no output".to_string(),
+            "launch 2 at 20.4s: wsb exec succeeded after 1 run(s), no output".to_string(),
+        ];
+        let dest = keep_start_logs(&home, &st, StartOutcome::Relaunched, &launches).unwrap();
+        assert_eq!(dest, home.join(FAILED_STARTS_DIR).join("s-2000000002-1-0"));
+        let report = fs::read_to_string(dest.join("start.txt")).unwrap();
+        assert!(
+            report.contains("outcome: the agent answered after 2 launches"),
+            "{report}"
+        );
+        assert!(!report.contains("error:"));
+        assert!(report.contains("launch 2 at 20.4s"));
+        assert!(
+            fs::read_to_string(dest.join("agent.log"))
+                .unwrap()
+                .contains("agent[10]: agent starting")
+        );
+        // The session itself is left as it is.
+        assert!(l.agent_log().exists());
         let _ = fs::remove_dir_all(&home);
     }
 
