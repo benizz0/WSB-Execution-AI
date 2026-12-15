@@ -1373,6 +1373,7 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                     &id,
                     GUEST_AGENT_EXE,
                     &wsb_agent_args,
+                    Some(&guest_tx_file()),
                     sandbox::SPAWN_RETRY_FOR,
                 )
                 .map(Some)
@@ -1434,7 +1435,7 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
     let ready = launched
         .and_then(|first| match first {
             Some(out) => {
-                launches.push(format!("launch 1: {out}"));
+                launches.push(launch_line(1, None, &out));
                 wait_wsb_agent(
                     &state,
                     opts.handshake_timeout,
@@ -1665,14 +1666,33 @@ fn wait_wsb_agent(
             &state.sandbox_id,
             GUEST_AGENT_EXE,
             args,
+            Some(&guest_tx_file()),
             deadline.saturating_duration_since(Instant::now()),
         )
         .map_err(|e| format!("cannot launch the agent again (launch {count}): {e}"))?;
-        launches.push(format!(
-            "launch {count} at {:.1}s: {out}",
-            start.elapsed().as_secs_f64()
-        ));
+        launches.push(launch_line(count, Some(start.elapsed()), &out));
     }
+}
+
+/// Guest path of the host-to-guest transport file. Each launch of the agent
+/// checks that it is visible first (#50): a launch before the mapped
+/// folders are visible would leave the agent without its files and log.
+fn guest_tx_file() -> String {
+    format!(r"{GUEST_TX_DIR}\{}", sandbox::STREAM_FILE)
+}
+
+/// The line of `start.txt` for launch `n` of the agent, `at` after the
+/// first wait for its Hello began (`None`: the first launch).
+fn launch_line(n: u32, at: Option<Duration>, out: &sandbox::ExecOutput) -> String {
+    let tx = match out.exit_code() {
+        Some(0) => "visible",
+        Some(sandbox::PROBE_MISSING) => "NOT visible",
+        _ => "unknown",
+    };
+    let when = at
+        .map(|d| format!(" at {:.1}s", d.as_secs_f64()))
+        .unwrap_or_default();
+    format!("launch {n}{when}: tx file {tx} in the guest; {out}")
 }
 
 /// Folder of the bridge home that keeps the logs of the last failed starts,
@@ -2665,6 +2685,28 @@ mod tests {
         assert!(report2.contains("agent.log: absent"), "{report2}");
         assert!(report2.contains("sandbox id: -"));
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn launch_line_tells_whether_the_guest_saw_the_tx_file() {
+        let out = |stdout: &str| sandbox::ExecOutput {
+            attempts: 1,
+            stdout: stdout.into(),
+        };
+        assert_eq!(
+            launch_line(1, None, &out("{\r\n  \"ExitCode\": 0\r\n}")),
+            "launch 1: tx file visible in the guest; wsb exec succeeded after 1 run(s), output: { \"ExitCode\": 0 }"
+        );
+        assert!(
+            launch_line(
+                2,
+                Some(Duration::from_millis(20_600)),
+                &out("{\"ExitCode\": 3}")
+            )
+            .starts_with("launch 2 at 20.6s: tx file NOT visible in the guest; ")
+        );
+        assert!(launch_line(1, None, &out("")).contains("tx file unknown"));
+        assert_eq!(guest_tx_file(), r"C:\bridge\tx\stream.bin");
     }
 
     #[test]
