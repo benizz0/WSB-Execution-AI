@@ -434,8 +434,39 @@ pub fn wsb_exec_system(id: &str, command: &str, retry_for: Duration) -> Result<(
 /// `retry_for` has elapsed (the sandbox, or its user session, may not be
 /// ready yet).
 pub fn wsb_exec(id: &str, run_as: &str, command: &str, retry_for: Duration) -> Result<(), String> {
+    wsb_exec_output(id, run_as, command, retry_for).map(|_| ())
+}
+
+/// What a successful `wsb exec` left to diagnose a launch: how many runs
+/// it took (the earlier ones failed while the guest booted) and what the
+/// last one printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub attempts: u32,
+    pub stdout: String,
+}
+
+impl std::fmt::Display for ExecOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "wsb exec succeeded after {} run(s)", self.attempts)?;
+        match self.stdout.trim() {
+            "" => write!(f, ", no output"),
+            out => write!(f, ", output: {out}"),
+        }
+    }
+}
+
+/// [`wsb_exec`], keeping the output of the successful run.
+pub fn wsb_exec_output(
+    id: &str,
+    run_as: &str,
+    command: &str,
+    retry_for: Duration,
+) -> Result<ExecOutput, String> {
     let until = Instant::now() + retry_for;
+    let mut attempts = 0;
     loop {
+        attempts += 1;
         match run_wsb(&[
             "exec",
             "--raw",
@@ -446,7 +477,7 @@ pub fn wsb_exec(id: &str, run_as: &str, command: &str, retry_for: Duration) -> R
             "--command",
             command,
         ]) {
-            Ok(_) => return Ok(()),
+            Ok(stdout) => return Ok(ExecOutput { attempts, stdout }),
             Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(500)),
             Err(e) => return Err(e),
         }
@@ -456,8 +487,17 @@ pub fn wsb_exec(id: &str, run_as: &str, command: &str, retry_for: Duration) -> R
 /// Start `program args` detached inside the sandbox (`wsb exec` waits for
 /// the process it starts, `start /b` returns immediately).
 pub fn wsb_spawn_detached(id: &str, program: &str, args: &str) -> Result<(), String> {
+    wsb_spawn_detached_output(id, program, args).map(|_| ())
+}
+
+/// [`wsb_spawn_detached`], keeping the output of `wsb exec`.
+pub fn wsb_spawn_detached_output(
+    id: &str,
+    program: &str,
+    args: &str,
+) -> Result<ExecOutput, String> {
     let cmd = format!("cmd.exe /d /c start \"\" /b \"{program}\" {args}");
-    wsb_exec_system(id, &cmd, Duration::from_secs(60))
+    wsb_exec_output(id, "System", &cmd, Duration::from_secs(60))
 }
 
 /// `wsb connect --id <id>`: open the remote desktop client of the sandbox
@@ -1017,6 +1057,26 @@ mod tests {
         assert!(fs::symlink_metadata(&link).is_err());
         assert!(target.join("keep.txt").is_file());
         let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn exec_output_is_reported() {
+        let quiet = ExecOutput {
+            attempts: 1,
+            stdout: " \r\n".into(),
+        };
+        assert_eq!(
+            quiet.to_string(),
+            "wsb exec succeeded after 1 run(s), no output"
+        );
+        let said = ExecOutput {
+            attempts: 3,
+            stdout: "{\"ExitCode\": 0}\r\n".into(),
+        };
+        assert_eq!(
+            said.to_string(),
+            "wsb exec succeeded after 3 run(s), output: {\"ExitCode\": 0}"
+        );
     }
 
     #[test]
