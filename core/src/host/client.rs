@@ -1369,14 +1369,7 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                 );
                 state.sandbox_id = id.clone();
                 state.save(&home).map_err(|e| e.to_string())?;
-                sandbox::wsb_spawn_detached_output(
-                    &id,
-                    GUEST_AGENT_EXE,
-                    &wsb_agent_args,
-                    Some(&guest_tx_file()),
-                    sandbox::SPAWN_RETRY_FOR,
-                )
-                .map(Some)
+                launch_wsb_agent(&id, &wsb_agent_args, sandbox::SPAWN_RETRY_FOR).map(Some)
             }
             SessionMode::Manual => {
                 state.save(&home).map_err(|e| e.to_string())?;
@@ -1662,16 +1655,34 @@ fn wait_wsb_agent(
         );
         // Within the handshake timeout, not the 60 s of a first launch: a
         // relaunch must not keep `start` past its deadline.
-        let out = sandbox::wsb_spawn_detached_output(
+        let out = launch_wsb_agent(
             &state.sandbox_id,
-            GUEST_AGENT_EXE,
             args,
-            Some(&guest_tx_file()),
             deadline.saturating_duration_since(Instant::now()),
         )
         .map_err(|e| format!("cannot launch the agent again (launch {count}): {e}"))?;
         launches.push(launch_line(count, Some(start.elapsed()), &out));
     }
+}
+
+/// Launch the SYSTEM agent of sandbox `id` with `args` by `wsb exec`
+/// (retried for `retry_for`). The command first checks that the tx file is
+/// visible, and ends only once the agent wrote its log, or about 10 s
+/// later: an agent whose launching command had already ended sometimes
+/// died while its DLLs initialised, before its first log line (#50).
+fn launch_wsb_agent(
+    id: &str,
+    args: &str,
+    retry_for: Duration,
+) -> Result<sandbox::ExecOutput, String> {
+    sandbox::wsb_spawn_detached_output(
+        id,
+        GUEST_AGENT_EXE,
+        args,
+        Some(&guest_tx_file()),
+        Some(&guest_agent_log()),
+        retry_for,
+    )
 }
 
 /// Guest path of the host-to-guest transport file. Each launch of the agent
@@ -1681,18 +1692,24 @@ fn guest_tx_file() -> String {
     format!(r"{GUEST_TX_DIR}\{}", sandbox::STREAM_FILE)
 }
 
+/// Guest path of the SYSTEM agent's log, written once the agent runs.
+fn guest_agent_log() -> String {
+    format!(r"{GUEST_RX_DIR}\{}", sandbox::AGENT_LOG)
+}
+
 /// The line of `start.txt` for launch `n` of the agent, `at` after the
 /// first wait for its Hello began (`None`: the first launch).
 fn launch_line(n: u32, at: Option<Duration>, out: &sandbox::ExecOutput) -> String {
-    let tx = match out.exit_code() {
-        Some(0) => "visible",
-        Some(sandbox::PROBE_MISSING) => "NOT visible",
+    let seen = match out.exit_code() {
+        Some(0) => "tx file visible, agent log written",
+        Some(sandbox::WAIT_MISSING) => "tx file visible, agent log NOT written",
+        Some(sandbox::PROBE_MISSING) => "tx file NOT visible",
         _ => "unknown",
     };
     let when = at
         .map(|d| format!(" at {:.1}s", d.as_secs_f64()))
         .unwrap_or_default();
-    format!("launch {n}{when}: tx file {tx} in the guest; {out}")
+    format!("launch {n}{when}: {seen} in the guest; {out}")
 }
 
 /// Folder of the bridge home that keeps the logs of the last failed starts,
@@ -2695,7 +2712,7 @@ mod tests {
         };
         assert_eq!(
             launch_line(1, None, &out("{\r\n  \"ExitCode\": 0\r\n}")),
-            "launch 1: tx file visible in the guest; wsb exec succeeded after 1 run(s), output: { \"ExitCode\": 0 }"
+            "launch 1: tx file visible, agent log written in the guest; wsb exec succeeded after 1 run(s), output: { \"ExitCode\": 0 }"
         );
         assert!(
             launch_line(
@@ -2705,8 +2722,13 @@ mod tests {
             )
             .starts_with("launch 2 at 20.6s: tx file NOT visible in the guest; ")
         );
-        assert!(launch_line(1, None, &out("")).contains("tx file unknown"));
+        assert!(
+            launch_line(1, None, &out("{\"ExitCode\": 4}"))
+                .starts_with("launch 1: tx file visible, agent log NOT written in the guest; ")
+        );
+        assert!(launch_line(1, None, &out("")).starts_with("launch 1: unknown in the guest; "));
         assert_eq!(guest_tx_file(), r"C:\bridge\tx\stream.bin");
+        assert_eq!(guest_agent_log(), r"C:\bridge\rx\agent.log");
     }
 
     #[test]

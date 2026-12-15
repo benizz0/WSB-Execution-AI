@@ -479,16 +479,49 @@ impl ExecOutput {
 /// guest (see [`spawn_command`]).
 pub const PROBE_MISSING: i64 = 3;
 
-/// The `cmd.exe` line that starts `program args` detached. With a `probe`
-/// path, it first checks that the file is visible in the guest and, if not,
-/// exits with [`PROBE_MISSING`] once the program is started: the program
-/// is started either way, the exit code only tells what the guest saw.
-pub fn spawn_command(program: &str, args: &str, probe: Option<&str>) -> String {
+/// Exit code of a launch command whose program did not create its
+/// `wait_for` file in time (see [`spawn_command`]).
+pub const WAIT_MISSING: i64 = 4;
+/// Checks of the `wait_for` file of [`spawn_command`], about one second
+/// apart.
+const WAIT_ROUNDS: u32 = 10;
+
+/// The `cmd.exe` line that starts `program args` detached.
+///
+/// With a `probe` path, it first checks that the file is visible in the
+/// guest and, if not, exits with [`PROBE_MISSING`] once the program is
+/// started: the program is started either way, the exit code only tells
+/// what the guest saw.
+///
+/// With a `wait_for` path, the command does not end before that file
+/// exists, for about [`WAIT_ROUNDS`] seconds at most, and exits with
+/// [`WAIT_MISSING`] if it never came (the probe's code wins). A program
+/// started by `wsb exec` can die while its DLLs initialise
+/// (`STATUS_DLL_INIT_FAILED`) once the command that started it has ended
+/// (#50): waiting for a file the program writes once running keeps that
+/// command alive past that point. `ping` sleeps: the sandbox may have no
+/// network, the loopback still answers. The `for` is in parentheses: in a
+/// block, its body would take the rest of the line, exit included.
+pub fn spawn_command(
+    program: &str,
+    args: &str,
+    probe: Option<&str>,
+    wait_for: Option<&str>,
+) -> String {
     let start = format!("start \"\" /b \"{program}\" {args}");
+    let (wait, ok) = match wait_for {
+        None => (String::new(), String::new()),
+        Some(w) => (
+            format!(
+                " & (for /l %i in (1,1,{WAIT_ROUNDS}) do (if not exist \"{w}\" ping -n 2 127.0.0.1 >nul))"
+            ),
+            format!(" & if exist \"{w}\" (exit 0) else (exit {WAIT_MISSING})"),
+        ),
+    };
     match probe {
-        None => format!("cmd.exe /d /c {start}"),
+        None => format!("cmd.exe /d /c {start}{wait}{ok}"),
         Some(p) => format!(
-            "cmd.exe /d /c if exist \"{p}\" ({start}) else ({start} & exit {PROBE_MISSING})"
+            "cmd.exe /d /c if exist \"{p}\" ({start}{wait}{ok}) else ({start}{wait} & exit {PROBE_MISSING})"
         ),
     }
 }
@@ -524,7 +557,7 @@ pub fn wsb_exec_output(
 /// Start `program args` detached inside the sandbox (`wsb exec` waits for
 /// the process it starts, `start /b` returns immediately).
 pub fn wsb_spawn_detached(id: &str, program: &str, args: &str) -> Result<(), String> {
-    wsb_spawn_detached_output(id, program, args, None, SPAWN_RETRY_FOR).map(|_| ())
+    wsb_spawn_detached_output(id, program, args, None, None, SPAWN_RETRY_FOR).map(|_| ())
 }
 
 /// How long [`wsb_spawn_detached`] retries `wsb exec` while the guest boots.
@@ -532,19 +565,21 @@ pub const SPAWN_RETRY_FOR: Duration = Duration::from_secs(60);
 
 /// [`wsb_spawn_detached`], keeping the output of `wsb exec`, with `wsb exec`
 /// retried for `retry_for` (run once at least). With a `probe` path, the
-/// exit code tells whether that file was visible in the guest at the launch
+/// exit code tells whether that file was visible in the guest at the launch;
+/// with a `wait_for` path, `wsb exec` returns once the program created it
 /// (see [`spawn_command`]).
 pub fn wsb_spawn_detached_output(
     id: &str,
     program: &str,
     args: &str,
     probe: Option<&str>,
+    wait_for: Option<&str>,
     retry_for: Duration,
 ) -> Result<ExecOutput, String> {
     wsb_exec_output(
         id,
         "System",
-        &spawn_command(program, args, probe),
+        &spawn_command(program, args, probe, wait_for),
         retry_for,
     )
 }
@@ -1144,14 +1179,30 @@ mod tests {
     #[test]
     fn spawn_command_probes_without_skipping_the_launch() {
         assert_eq!(
-            spawn_command(r"C:\a\p.exe", "x --y", None),
+            spawn_command(r"C:\a\p.exe", "x --y", None, None),
             r#"cmd.exe /d /c start "" /b "C:\a\p.exe" x --y"#
         );
         // The form checked against wsb.exe: ExitCode 3 when the file is
         // missing, 0 when it is there, the program started in both cases.
         assert_eq!(
-            spawn_command(r"C:\a\p.exe", "x", Some(r"C:\b\s.bin")),
+            spawn_command(r"C:\a\p.exe", "x", Some(r"C:\b\s.bin"), None),
             r#"cmd.exe /d /c if exist "C:\b\s.bin" (start "" /b "C:\a\p.exe" x) else (start "" /b "C:\a\p.exe" x & exit 3)"#
+        );
+        // Checked against wsb.exe as well: 0 once the log exists, 4 after
+        // about 10 s without it, 3 when the probe file is missing.
+        let wait =
+            r#" & (for /l %i in (1,1,10) do (if not exist "C:\r\a.log" ping -n 2 127.0.0.1 >nul))"#;
+        assert_eq!(
+            spawn_command(r"C:\a\p.exe", "x", Some(r"C:\b\s.bin"), Some(r"C:\r\a.log")),
+            format!(
+                r#"cmd.exe /d /c if exist "C:\b\s.bin" (start "" /b "C:\a\p.exe" x{wait} & if exist "C:\r\a.log" (exit 0) else (exit 4)) else (start "" /b "C:\a\p.exe" x{wait} & exit 3)"#
+            )
+        );
+        assert_eq!(
+            spawn_command(r"C:\a\p.exe", "x", None, Some(r"C:\r\a.log")),
+            format!(
+                r#"cmd.exe /d /c start "" /b "C:\a\p.exe" x{wait} & if exist "C:\r\a.log" (exit 0) else (exit 4)"#
+            )
         );
     }
 
