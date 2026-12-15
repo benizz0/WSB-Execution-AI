@@ -487,17 +487,22 @@ pub fn wsb_exec_output(
 /// Start `program args` detached inside the sandbox (`wsb exec` waits for
 /// the process it starts, `start /b` returns immediately).
 pub fn wsb_spawn_detached(id: &str, program: &str, args: &str) -> Result<(), String> {
-    wsb_spawn_detached_output(id, program, args).map(|_| ())
+    wsb_spawn_detached_output(id, program, args, SPAWN_RETRY_FOR).map(|_| ())
 }
 
-/// [`wsb_spawn_detached`], keeping the output of `wsb exec`.
+/// How long [`wsb_spawn_detached`] retries `wsb exec` while the guest boots.
+pub const SPAWN_RETRY_FOR: Duration = Duration::from_secs(60);
+
+/// [`wsb_spawn_detached`], keeping the output of `wsb exec`, with `wsb exec`
+/// retried for `retry_for` (run once at least).
 pub fn wsb_spawn_detached_output(
     id: &str,
     program: &str,
     args: &str,
+    retry_for: Duration,
 ) -> Result<ExecOutput, String> {
     let cmd = format!("cmd.exe /d /c start \"\" /b \"{program}\" {args}");
-    wsb_exec_output(id, "System", &cmd, Duration::from_secs(60))
+    wsb_exec_output(id, "System", &cmd, retry_for)
 }
 
 /// `wsb connect --id <id>`: open the remote desktop client of the sandbox

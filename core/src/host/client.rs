@@ -1369,7 +1369,13 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                 );
                 state.sandbox_id = id.clone();
                 state.save(&home).map_err(|e| e.to_string())?;
-                sandbox::wsb_spawn_detached_output(&id, GUEST_AGENT_EXE, &wsb_agent_args).map(Some)
+                sandbox::wsb_spawn_detached_output(
+                    &id,
+                    GUEST_AGENT_EXE,
+                    &wsb_agent_args,
+                    sandbox::SPAWN_RETRY_FOR,
+                )
+                .map(Some)
             }
             SessionMode::Manual => {
                 state.save(&home).map_err(|e| e.to_string())?;
@@ -1605,7 +1611,8 @@ fn hello_wait_slice(now: Instant, deadline: Instant, launches: u32) -> (Instant,
 /// Wait for the Hello of the SYSTEM agent of a `wsb` session, launched once
 /// already with `args`. Now and then the agent never answers although
 /// `wsb exec` succeeded, and the next start works (#50): a silent agent is
-/// launched again, up to [`MAX_AGENT_LAUNCHES`] in all, within `timeout`.
+/// launched again, up to [`MAX_AGENT_LAUNCHES`] in all, within `timeout`
+/// (the `wsb exec` of a relaunch included).
 /// A launch while an earlier agent still runs is harmless: the agent
 /// serves a transport only if it holds its instance mutex, the other one
 /// exits. The reader is kept, so a Hello written meanwhile is not missed.
@@ -1636,7 +1643,15 @@ fn wait_wsb_agent(
             "wsb-bridge: agent did not answer within {}s, launching it again ({count}/{MAX_AGENT_LAUNCHES})",
             AGENT_RELAUNCH_AFTER.as_secs()
         );
-        let out = sandbox::wsb_spawn_detached_output(&state.sandbox_id, GUEST_AGENT_EXE, args)?;
+        // Within the handshake timeout, not the 60 s of a first launch: a
+        // relaunch must not keep `start` past its deadline.
+        let out = sandbox::wsb_spawn_detached_output(
+            &state.sandbox_id,
+            GUEST_AGENT_EXE,
+            args,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .map_err(|e| format!("cannot launch the agent again (launch {count}): {e}"))?;
         launches.push(format!(
             "launch {count} at {:.1}s: {out}",
             start.elapsed().as_secs_f64()
