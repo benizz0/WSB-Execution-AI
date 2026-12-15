@@ -2,8 +2,8 @@
 //! (`start`, `status`, `exec`, `put`, `get`, `stop`).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Read, Write};
-use std::os::windows::fs::FileExt;
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
 };
@@ -1491,12 +1495,20 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                 ("agent", layout.agent_log()),
                 ("desktop agent", layout.desktop_log()),
             ] {
-                let log = fs::read(path).unwrap_or_default();
-                if !log.is_empty() {
+                if let Ok((tail, _)) = read_log_tail(&path, 4096)
+                    && !tail.is_empty()
+                {
                     eprintln!("--- {name} log ---");
-                    let tail = &log[log.len().saturating_sub(4096)..];
-                    eprintln!("{}", sanitize_line(&String::from_utf8_lossy(tail)));
+                    eprintln!("{}", sanitize_line(&String::from_utf8_lossy(&tail)));
                 }
+            }
+            // The cleanup deletes the session folder, logs included.
+            match keep_failed_start(&home, &state, &e, &launches) {
+                Ok(dir) => eprintln!(
+                    "wsb-bridge: logs of the failed start kept in {}",
+                    dir.display()
+                ),
+                Err(k) => eprintln!("wsb-bridge: cannot keep the logs of the failed start: {k}"),
             }
             eprintln!("wsb-bridge: start failed, cleaning up");
             if let Err(c) = teardown(&home, &state, false, false) {
@@ -1629,6 +1641,128 @@ fn wait_wsb_agent(
             "launch {count} at {:.1}s: {out}",
             start.elapsed().as_secs_f64()
         ));
+    }
+}
+
+/// Folder of the bridge home that keeps the logs of the last failed starts.
+pub const FAILED_STARTS_DIR: &str = "failed-starts";
+/// Failed starts kept in [`FAILED_STARTS_DIR`]; the oldest are removed.
+const MAX_FAILED_STARTS: usize = 10;
+/// Bytes kept from the end of each agent log of a failed start.
+const MAX_KEPT_LOG: u64 = 64 * 1024;
+
+/// The last `max` bytes of a log the sandbox wrote in `rx\`, and its size.
+/// The sandbox controls `rx\`: a link, a junction or a folder in place of
+/// the log is refused, never followed.
+fn read_log_tail(path: &Path, max: u64) -> io::Result<(Vec<u8>, u64)> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let info = win::file_info(&f)?;
+    if info.is_reparse_point() || info.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(io::Error::other("not a plain file"));
+    }
+    f.seek(SeekFrom::Start(info.size.saturating_sub(max)))?;
+    let mut tail = Vec::new();
+    f.take(max).read_to_end(&mut tail)?;
+    Ok((tail, info.size))
+}
+
+/// A folder, not a link or junction to one.
+fn is_plain_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|md| md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+        .unwrap_or(false)
+}
+
+/// Copy what explains a failed start into
+/// `<home>\failed-starts\<session>\` before the cleanup deletes the session
+/// folder (#50): `start.txt` (the error, each launch of the agent by
+/// `wsb exec`) and the end of each agent log. Only the last
+/// [`MAX_FAILED_STARTS`] failed starts are kept.
+fn keep_failed_start(
+    home: &Path,
+    st: &SessionState,
+    error: &str,
+    launches: &[String],
+) -> io::Result<PathBuf> {
+    let dir = home.join(FAILED_STARTS_DIR);
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    if !is_plain_dir(&dir) {
+        return Err(io::Error::other(format!(
+            "{} is not a plain folder",
+            dir.display()
+        )));
+    }
+    prune_failed_starts(&dir, MAX_FAILED_STARTS - 1);
+    let layout = st.layout();
+    let name = layout
+        .root
+        .file_name()
+        .ok_or_else(|| io::Error::other("the session folder has no name"))?;
+    let dest = dir.join(name);
+    fs::create_dir(&dest)?;
+
+    let mut report = format!(
+        "# failed start of {}\nerror: {}\nmode: {}\nsandbox id: {}\nhost build: {}\n",
+        layout.root.display(),
+        sanitize_line(error),
+        st.mode.as_str(),
+        if st.sandbox_id.is_empty() {
+            "-"
+        } else {
+            &st.sandbox_id
+        },
+        crate::BUILD_ID
+    );
+    for l in launches {
+        report.push_str(&sanitize_line(l));
+        report.push('\n');
+    }
+    report.push_str("# the logs kept next to this file were written in the sandbox: untrusted\n");
+    let mut logs = vec![layout.agent_log()];
+    if st.desktop.is_some() {
+        logs.push(layout.desktop_log());
+    }
+    for path in logs {
+        let Some(file) = path.file_name() else {
+            continue;
+        };
+        let line = match read_log_tail(&path, MAX_KEPT_LOG) {
+            Ok((tail, size)) => {
+                fs::write(dest.join(file), &tail)?;
+                format!("last {} of {size} bytes kept", tail.len())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => "absent".to_string(),
+            Err(e) => format!("not kept ({e})"),
+        };
+        report.push_str(&format!("{}: {line}\n", file.to_string_lossy()));
+    }
+    fs::write(dest.join("start.txt"), report)?;
+    Ok(dest)
+}
+
+/// Remove the oldest failed starts kept in `dir` so that at most `keep`
+/// remain. Their names are session names, which start with the creation
+/// time: sorted by name, the oldest come first.
+fn prune_failed_starts(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut kept: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| is_plain_dir(p))
+        .collect();
+    kept.sort();
+    let excess = kept.len().saturating_sub(keep);
+    for p in kept.into_iter().take(excess) {
+        let _ = fs::remove_dir_all(p);
     }
 }
 
@@ -2386,6 +2520,92 @@ mod tests {
         assert_eq!(got.pid, 42);
         drop((frames, w));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn log_tail_is_bounded_and_never_follows_a_junction() {
+        let root = std::env::temp_dir().join(format!("wsbb-tail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("target")).unwrap();
+        let log = root.join("agent.log");
+        fs::write(&log, b"0123456789").unwrap();
+        assert_eq!(read_log_tail(&log, 4).unwrap(), (b"6789".to_vec(), 10));
+        assert_eq!(
+            read_log_tail(&log, 64).unwrap(),
+            (b"0123456789".to_vec(), 10)
+        );
+        let missing = read_log_tail(&root.join("none.log"), 64).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        // A folder, or a junction the sandbox put in place of the log.
+        assert!(read_log_tail(&root.join("target"), 64).is_err());
+        fs::write(root.join("target").join("secret"), b"host data").unwrap();
+        let link = root.join("link.log");
+        let made = Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(root.join("target"))
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(read_log_tail(&link, 64).is_err());
+        assert!(!is_plain_dir(&link));
+        fs::remove_dir(&link).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_start_keeps_its_logs_and_only_the_last_ones() {
+        let home = std::env::temp_dir().join(format!("wsbb-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let mut st = state(&home.join("sessions").join("s-2000000000-1-0"), 1);
+        st.mode = SessionMode::Wsb;
+        st.sandbox_id = "e8aa91d4-9a58-4fc6-8bf4-c8c7e922b302".into();
+        let l = st.layout();
+        fs::create_dir_all(l.rx_dir()).unwrap();
+        fs::write(l.agent_log(), b"agent starting\n").unwrap();
+        // Older failed starts, over the limit.
+        let kept_dir = home.join(FAILED_STARTS_DIR);
+        for i in 0..MAX_FAILED_STARTS + 2 {
+            fs::create_dir_all(kept_dir.join(format!("s-{}-1-0", 1_000_000_000 + i))).unwrap();
+        }
+
+        let launches = vec!["launch 1: wsb exec succeeded after 1 run(s), no output".to_string()];
+        let dest = keep_failed_start(&home, &st, "agent did not answer\x1b[2J", &launches).unwrap();
+        assert_eq!(dest, kept_dir.join("s-2000000000-1-0"));
+        let report = fs::read_to_string(dest.join("start.txt")).unwrap();
+        assert!(
+            report.contains("error: agent did not answer^[[2J"),
+            "{report}"
+        );
+        assert!(report.contains("sandbox id: e8aa91d4-9a58-4fc6-8bf4-c8c7e922b302"));
+        assert!(report.contains("launch 1: wsb exec succeeded after 1 run(s)"));
+        assert!(
+            report.contains("agent.log: last 15 of 15 bytes kept"),
+            "{report}"
+        );
+        assert!(!report.contains("desktop.log"));
+        assert_eq!(
+            fs::read(dest.join("agent.log")).unwrap(),
+            b"agent starting\n"
+        );
+
+        let left: Vec<String> = fs::read_dir(&kept_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left.len(), MAX_FAILED_STARTS);
+        assert!(!left.contains(&"s-1000000000-1-0".to_string()));
+        assert!(left.contains(&"s-1000000011-1-0".to_string()));
+
+        // No log at all: the agent never wrote one.
+        let mut st2 = state(&home.join("sessions").join("s-2000000001-1-0"), 1);
+        st2.mode = SessionMode::Wsb;
+        let dest2 = keep_failed_start(&home, &st2, "x", &[]).unwrap();
+        let report2 = fs::read_to_string(dest2.join("start.txt")).unwrap();
+        assert!(report2.contains("agent.log: absent"), "{report2}");
+        assert!(report2.contains("sandbox id: -"));
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
