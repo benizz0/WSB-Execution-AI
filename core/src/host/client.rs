@@ -1345,7 +1345,15 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
         guard: None,
     };
 
-    let launched = (|| -> Result<(), String> {
+    let wsb_agent_args = agent_args(
+        &opts,
+        &format!(r"{GUEST_TX_DIR}\{}", sandbox::STREAM_FILE),
+        &format!(r"{GUEST_RX_DIR}\{}", sandbox::STREAM_FILE),
+        &format!(r"{GUEST_RX_DIR}\{}", sandbox::AGENT_LOG),
+        false,
+    );
+    // Wsb mode: what `wsb exec` said when it launched the agent.
+    let launched = (|| -> Result<Option<sandbox::ExecOutput>, String> {
         match opts.mode {
             SessionMode::Wsb => {
                 let t = Instant::now();
@@ -1357,14 +1365,7 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                 );
                 state.sandbox_id = id.clone();
                 state.save(&home).map_err(|e| e.to_string())?;
-                let args = agent_args(
-                    &opts,
-                    &format!(r"{GUEST_TX_DIR}\{}", sandbox::STREAM_FILE),
-                    &format!(r"{GUEST_RX_DIR}\{}", sandbox::STREAM_FILE),
-                    &format!(r"{GUEST_RX_DIR}\{}", sandbox::AGENT_LOG),
-                    false,
-                );
-                sandbox::wsb_spawn_detached(&id, GUEST_AGENT_EXE, &args)
+                sandbox::wsb_spawn_detached_output(&id, GUEST_AGENT_EXE, &wsb_agent_args).map(Some)
             }
             SessionMode::Manual => {
                 state.save(&home).map_err(|e| e.to_string())?;
@@ -1378,7 +1379,7 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                         layout.wsb_file().display()
                     );
                 }
-                Ok(())
+                Ok(None)
             }
             SessionMode::Local => {
                 state.save(&home).map_err(|e| e.to_string())?;
@@ -1411,14 +1412,28 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                     .stderr(Stdio::null())
                     .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
                     .spawn()
-                    .map(|_| ())
+                    .map(|_| None)
                     .map_err(|e| format!("cannot start local agent: {e}"))
             }
         }
     })();
 
+    // One line per launch of the agent by `wsb exec`, kept with the logs
+    // of a failed start.
+    let mut launches: Vec<String> = Vec::new();
     let ready = launched
-        .and_then(|_| wait_handshake(&state, ChannelKind::Exec, opts.handshake_timeout))
+        .and_then(|first| match first {
+            Some(out) => {
+                launches.push(format!("launch 1: {out}"));
+                wait_wsb_agent(
+                    &state,
+                    opts.handshake_timeout,
+                    &wsb_agent_args,
+                    &mut launches,
+                )
+            }
+            None => wait_handshake(&state, ChannelKind::Exec, opts.handshake_timeout),
+        })
         .and_then(|hello| {
             state.agent_pid = hello.pid;
             state.agent_info = hello.info.clone();
@@ -1551,6 +1566,75 @@ pub fn wait_handshake(
     kind: ChannelKind,
     timeout: Duration,
 ) -> Result<Hello, String> {
+    let mut frames = hello_reader(state, kind)?;
+    read_hello(&mut frames, Instant::now() + timeout)?
+        .ok_or_else(|| format!("agent did not answer within {}s", timeout.as_secs()))
+}
+
+/// Without the agent's Hello this long after launching it, `start` launches
+/// the SYSTEM agent again (#50). The Hello normally comes about 2 s after
+/// the launch.
+const AGENT_RELAUNCH_AFTER: Duration = Duration::from_secs(20);
+/// Launches of the SYSTEM agent by `start`, the first one included.
+const MAX_AGENT_LAUNCHES: u32 = 3;
+
+/// End of the next wait for the agent's Hello, and whether to launch the
+/// agent again if that wait ends without it. The last wait runs to the
+/// handshake deadline.
+fn hello_wait_slice(now: Instant, deadline: Instant, launches: u32) -> (Instant, bool) {
+    let next = now + AGENT_RELAUNCH_AFTER;
+    if launches < MAX_AGENT_LAUNCHES && next < deadline {
+        (next, true)
+    } else {
+        (deadline, false)
+    }
+}
+
+/// Wait for the Hello of the SYSTEM agent of a `wsb` session, launched once
+/// already with `args`. Now and then the agent never answers although
+/// `wsb exec` succeeded, and the next start works (#50): a silent agent is
+/// launched again, up to [`MAX_AGENT_LAUNCHES`] in all, within `timeout`.
+/// A launch while an earlier agent still runs is harmless: the agent
+/// serves a transport only if it holds its instance mutex, the other one
+/// exits. The reader is kept, so a Hello written meanwhile is not missed.
+/// Each launch is recorded in `launches`.
+fn wait_wsb_agent(
+    state: &SessionState,
+    timeout: Duration,
+    args: &str,
+    launches: &mut Vec<String>,
+) -> Result<Hello, String> {
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let mut frames = hello_reader(state, ChannelKind::Exec)?;
+    let mut count = 1;
+    loop {
+        let (until, relaunch) = hello_wait_slice(Instant::now(), deadline, count);
+        if let Some(h) = read_hello(&mut frames, until)? {
+            return Ok(h);
+        }
+        if !relaunch {
+            return Err(format!(
+                "agent did not answer within {}s ({count} launch(es) of the agent)",
+                timeout.as_secs()
+            ));
+        }
+        count += 1;
+        eprintln!(
+            "wsb-bridge: agent did not answer within {}s, launching it again ({count}/{MAX_AGENT_LAUNCHES})",
+            AGENT_RELAUNCH_AFTER.as_secs()
+        );
+        let out = sandbox::wsb_spawn_detached_output(&state.sandbox_id, GUEST_AGENT_EXE, args)?;
+        launches.push(format!(
+            "launch {count} at {:.1}s: {out}",
+            start.elapsed().as_secs_f64()
+        ));
+    }
+}
+
+/// Reader of the guest-to-host file of a channel, from its start: where the
+/// agent writes its Hello.
+fn hello_reader(state: &SessionState, kind: ChannelKind) -> Result<FrameReader, String> {
     let files = channel_files(state, kind)?;
     let reader = FileReader::open(
         &files.rx,
@@ -1561,16 +1645,17 @@ pub fn wait_handshake(
         Some(files.rx_id),
     )
     .map_err(|e| e.to_string())?;
-    let mut frames = FrameReader::new(reader, state.max_payload);
-    let deadline = Instant::now() + timeout;
-    let f = frames
-        .read_frame(Some(deadline), Some(win::ctrl_c_flag()))
-        .map_err(|e| match e {
-            ReadError::Transport(TransportError::TimedOut) => {
-                format!("agent did not answer within {}s", timeout.as_secs())
-            }
-            e => format!("waiting for agent hello: {e}"),
-        })?;
+    Ok(FrameReader::new(reader, state.max_payload))
+}
+
+/// Read and check the agent's Hello. `None` when `deadline` passed first:
+/// the reader can be used again for a later deadline.
+fn read_hello(frames: &mut FrameReader, deadline: Instant) -> Result<Option<Hello>, String> {
+    let f = match frames.read_frame(Some(deadline), Some(win::ctrl_c_flag())) {
+        Ok(f) => f,
+        Err(ReadError::Transport(TransportError::TimedOut)) => return Ok(None),
+        Err(e) => return Err(format!("waiting for agent hello: {e}")),
+    };
     match f.msg_type {
         MessageType::Hello if f.stream_id == SESSION_STREAM => {
             let h = Hello::decode(&f.payload).map_err(|e| e.to_string())?;
@@ -1581,7 +1666,7 @@ pub fn wait_handshake(
                 ));
             }
             check_agent_build(&h.info)?;
-            Ok(h)
+            Ok(Some(h))
         }
         MessageType::Error => {
             let p = ErrorPayload::decode(&f.payload).map_err(|e| e.to_string())?;
@@ -2233,6 +2318,74 @@ mod tests {
         assert_eq!(check_timeout_ms(0), 60_000);
         assert_eq!(check_timeout_ms(1024 * 1024 * 1024), 111_000);
         assert_eq!(check_timeout_ms(u64::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn silent_agent_is_launched_again_within_the_handshake_timeout() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(120);
+        // Launches 2 and 3 after 20 s of silence each, then the last wait
+        // runs to the deadline.
+        assert_eq!(
+            hello_wait_slice(t0, deadline, 1),
+            (t0 + AGENT_RELAUNCH_AFTER, true)
+        );
+        let t1 = t0 + AGENT_RELAUNCH_AFTER;
+        assert_eq!(
+            hello_wait_slice(t1, deadline, 2),
+            (t1 + AGENT_RELAUNCH_AFTER, true)
+        );
+        assert_eq!(
+            hello_wait_slice(t1 + AGENT_RELAUNCH_AFTER, deadline, MAX_AGENT_LAUNCHES),
+            (deadline, false)
+        );
+        // A timeout shorter than the relaunch delay: one launch only.
+        let short = t0 + Duration::from_secs(10);
+        assert_eq!(hello_wait_slice(t0, short, 1), (short, false));
+        // Never a relaunch whose wait would end at or past the deadline.
+        let tight = t0 + AGENT_RELAUNCH_AFTER;
+        assert_eq!(hello_wait_slice(t0, tight, 1), (tight, false));
+    }
+
+    #[test]
+    fn hello_wait_resumes_after_a_timed_out_wait() {
+        let root = std::env::temp_dir().join(format!("wsbb-hello-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut st = state(&root, 1);
+        let l = st.layout();
+        fs::create_dir_all(l.tx_dir()).unwrap();
+        fs::create_dir_all(l.rx_dir()).unwrap();
+        let cap = st.max_file_size;
+        st.tx_id = crate::transport::create_transport_file(&l.tx_file(), H2G_FORMAT, cap).unwrap();
+        st.rx_id = crate::transport::create_transport_file(&l.rx_file(), G2H_FORMAT, cap).unwrap();
+        fs::write(l.lock_file(), [0u8; 16]).unwrap();
+
+        let mut frames = hello_reader(&st, ChannelKind::Exec).unwrap();
+        // Nothing written yet: the wait times out, no error.
+        let soon = Instant::now() + Duration::from_millis(200);
+        assert_eq!(read_hello(&mut frames, soon).unwrap(), None);
+
+        // A later launch answers: the same reader gets the Hello.
+        let hello = Hello {
+            min_version: MIN_SUPPORTED_VERSION,
+            max_version: MAX_SUPPORTED_VERSION,
+            selected_version: MAX_SUPPORTED_VERSION,
+            pid: 42,
+            max_payload: 1024,
+            info: format!("agent;build={}", crate::BUILD_ID),
+        };
+        let mut w = FileWriter::open(&l.rx_file(), G2H_FORMAT, cap, false, false, None).unwrap();
+        write_frame(
+            &mut w,
+            &Frame::new(MessageType::Hello, SESSION_STREAM, hello.encode()),
+            1024,
+        )
+        .unwrap();
+        let later = Instant::now() + Duration::from_secs(5);
+        let got = read_hello(&mut frames, later).unwrap().unwrap();
+        assert_eq!(got.pid, 42);
+        drop((frames, w));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
