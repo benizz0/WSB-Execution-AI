@@ -2,8 +2,8 @@
 //! (`start`, `status`, `exec`, `put`, `get`, `stop`).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Read, Write};
-use std::os::windows::fs::FileExt;
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
 };
@@ -1345,7 +1349,15 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
         guard: None,
     };
 
-    let launched = (|| -> Result<(), String> {
+    let wsb_agent_args = agent_args(
+        &opts,
+        &format!(r"{GUEST_TX_DIR}\{}", sandbox::STREAM_FILE),
+        &format!(r"{GUEST_RX_DIR}\{}", sandbox::STREAM_FILE),
+        &format!(r"{GUEST_RX_DIR}\{}", sandbox::AGENT_LOG),
+        false,
+    );
+    // Wsb mode: what `wsb exec` said when it launched the agent.
+    let launched = (|| -> Result<Option<sandbox::ExecOutput>, String> {
         match opts.mode {
             SessionMode::Wsb => {
                 let t = Instant::now();
@@ -1357,14 +1369,7 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                 );
                 state.sandbox_id = id.clone();
                 state.save(&home).map_err(|e| e.to_string())?;
-                let args = agent_args(
-                    &opts,
-                    &format!(r"{GUEST_TX_DIR}\{}", sandbox::STREAM_FILE),
-                    &format!(r"{GUEST_RX_DIR}\{}", sandbox::STREAM_FILE),
-                    &format!(r"{GUEST_RX_DIR}\{}", sandbox::AGENT_LOG),
-                    false,
-                );
-                sandbox::wsb_spawn_detached(&id, GUEST_AGENT_EXE, &args)
+                launch_wsb_agent(&id, &wsb_agent_args, sandbox::SPAWN_RETRY_FOR).map(Some)
             }
             SessionMode::Manual => {
                 state.save(&home).map_err(|e| e.to_string())?;
@@ -1378,7 +1383,7 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                         layout.wsb_file().display()
                     );
                 }
-                Ok(())
+                Ok(None)
             }
             SessionMode::Local => {
                 state.save(&home).map_err(|e| e.to_string())?;
@@ -1411,14 +1416,28 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                     .stderr(Stdio::null())
                     .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
                     .spawn()
-                    .map(|_| ())
+                    .map(|_| None)
                     .map_err(|e| format!("cannot start local agent: {e}"))
             }
         }
     })();
 
+    // One line per launch of the agent by `wsb exec`, kept with the logs
+    // of a failed start or of one that needed a relaunch.
+    let mut launches: Vec<String> = Vec::new();
     let ready = launched
-        .and_then(|_| wait_handshake(&state, ChannelKind::Exec, opts.handshake_timeout))
+        .and_then(|first| match first {
+            Some(out) => {
+                launches.push(launch_line(1, None, &out));
+                wait_wsb_agent(
+                    &state,
+                    opts.handshake_timeout,
+                    &wsb_agent_args,
+                    &mut launches,
+                )
+            }
+            None => wait_handshake(&state, ChannelKind::Exec, opts.handshake_timeout),
+        })
         .and_then(|hello| {
             state.agent_pid = hello.pid;
             state.agent_info = hello.info.clone();
@@ -1443,6 +1462,22 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
         });
     match ready {
         Ok((hello, desktop)) => {
+            if launches.len() > 1 {
+                // The cause of #50 is still unknown: what became of the
+                // first agent is in agent.log, deleted at the next stop.
+                // Kept only once the whole start succeeded: a later failure
+                // keeps its own report, launches included.
+                match keep_start_logs(&home, &state, StartOutcome::Relaunched, &launches) {
+                    Ok(dir) => eprintln!(
+                        "wsb-bridge: the agent answered after {} launches; logs kept in {}",
+                        launches.len(),
+                        dir.display()
+                    ),
+                    Err(k) => {
+                        eprintln!("wsb-bridge: cannot keep the logs of the relaunched start: {k}")
+                    }
+                }
+            }
             println!("session: {}", layout.root.display());
             match state.mode {
                 SessionMode::Wsb => println!("sandbox id: {}", state.sandbox_id),
@@ -1476,12 +1511,20 @@ pub fn start(opts: StartOptions) -> Result<(), String> {
                 ("agent", layout.agent_log()),
                 ("desktop agent", layout.desktop_log()),
             ] {
-                let log = fs::read(path).unwrap_or_default();
-                if !log.is_empty() {
+                if let Ok((tail, _)) = read_log_tail(&path, 4096)
+                    && !tail.is_empty()
+                {
                     eprintln!("--- {name} log ---");
-                    let tail = &log[log.len().saturating_sub(4096)..];
-                    eprintln!("{}", sanitize_line(&String::from_utf8_lossy(tail)));
+                    eprintln!("{}", sanitize_line(&String::from_utf8_lossy(&tail)));
                 }
+            }
+            // The cleanup deletes the session folder, logs included.
+            match keep_start_logs(&home, &state, StartOutcome::Failed(&e), &launches) {
+                Ok(dir) => eprintln!(
+                    "wsb-bridge: logs of the failed start kept in {}",
+                    dir.display()
+                ),
+                Err(k) => eprintln!("wsb-bridge: cannot keep the logs of the failed start: {k}"),
             }
             eprintln!("wsb-bridge: start failed, cleaning up");
             if let Err(c) = teardown(&home, &state, false, false) {
@@ -1551,6 +1594,271 @@ pub fn wait_handshake(
     kind: ChannelKind,
     timeout: Duration,
 ) -> Result<Hello, String> {
+    let mut frames = hello_reader(state, kind)?;
+    read_hello(&mut frames, Instant::now() + timeout)?
+        .ok_or_else(|| format!("agent did not answer within {}s", timeout.as_secs()))
+}
+
+/// Without the agent's Hello this long after launching it, `start` launches
+/// the SYSTEM agent again (#50). The Hello normally comes about 2 s after
+/// the launch.
+const AGENT_RELAUNCH_AFTER: Duration = Duration::from_secs(20);
+/// Launches of the SYSTEM agent by `start`, the first one included.
+const MAX_AGENT_LAUNCHES: u32 = 3;
+
+/// End of the next wait for the agent's Hello, and whether to launch the
+/// agent again if that wait ends without it. The last wait runs to the
+/// handshake deadline.
+fn hello_wait_slice(now: Instant, deadline: Instant, launches: u32) -> (Instant, bool) {
+    let next = now + AGENT_RELAUNCH_AFTER;
+    if launches < MAX_AGENT_LAUNCHES && next < deadline {
+        (next, true)
+    } else {
+        (deadline, false)
+    }
+}
+
+/// Wait for the Hello of the SYSTEM agent of a `wsb` session, launched once
+/// already with `args`. Now and then the agent never answers although
+/// `wsb exec` succeeded, and the next start works (#50): a silent agent is
+/// launched again, up to [`MAX_AGENT_LAUNCHES`] in all, within `timeout`
+/// (the `wsb exec` of a relaunch included).
+/// A launch while an earlier agent still runs is harmless: the agent
+/// serves a transport only if it holds its instance mutex, the other one
+/// exits. The reader is kept, so a Hello written meanwhile is not missed.
+/// Each launch is recorded in `launches`.
+fn wait_wsb_agent(
+    state: &SessionState,
+    timeout: Duration,
+    args: &str,
+    launches: &mut Vec<String>,
+) -> Result<Hello, String> {
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let mut frames = hello_reader(state, ChannelKind::Exec)?;
+    let mut count = 1;
+    loop {
+        let (until, relaunch) = hello_wait_slice(Instant::now(), deadline, count);
+        if let Some(h) = read_hello(&mut frames, until)? {
+            return Ok(h);
+        }
+        if !relaunch {
+            return Err(format!(
+                "agent did not answer within {}s ({count} launch(es) of the agent)",
+                timeout.as_secs()
+            ));
+        }
+        count += 1;
+        eprintln!(
+            "wsb-bridge: agent did not answer within {}s, launching it again ({count}/{MAX_AGENT_LAUNCHES})",
+            AGENT_RELAUNCH_AFTER.as_secs()
+        );
+        // Within the handshake timeout, not the 60 s of a first launch: a
+        // relaunch must not keep `start` past its deadline.
+        let out = launch_wsb_agent(
+            &state.sandbox_id,
+            args,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .map_err(|e| format!("cannot launch the agent again (launch {count}): {e}"))?;
+        launches.push(launch_line(count, Some(start.elapsed()), &out));
+    }
+}
+
+/// Launch the SYSTEM agent of sandbox `id` with `args` by `wsb exec`
+/// (retried for `retry_for`). The command first checks that the tx file is
+/// visible, and ends only once the agent wrote its log, or about 10 s
+/// later: an agent whose launching command had already ended sometimes
+/// died while its DLLs initialised, before its first log line (#50).
+fn launch_wsb_agent(
+    id: &str,
+    args: &str,
+    retry_for: Duration,
+) -> Result<sandbox::ExecOutput, String> {
+    sandbox::wsb_spawn_detached_output(
+        id,
+        GUEST_AGENT_EXE,
+        args,
+        Some(&guest_tx_file()),
+        Some(&guest_agent_log()),
+        retry_for,
+    )
+}
+
+/// Guest path of the host-to-guest transport file. Each launch of the agent
+/// checks that it is visible first (#50): a launch before the mapped
+/// folders are visible would leave the agent without its files and log.
+fn guest_tx_file() -> String {
+    format!(r"{GUEST_TX_DIR}\{}", sandbox::STREAM_FILE)
+}
+
+/// Guest path of the SYSTEM agent's log, written once the agent runs.
+fn guest_agent_log() -> String {
+    format!(r"{GUEST_RX_DIR}\{}", sandbox::AGENT_LOG)
+}
+
+/// The line of `start.txt` for launch `n` of the agent, `at` after the
+/// first wait for its Hello began (`None`: the first launch).
+fn launch_line(n: u32, at: Option<Duration>, out: &sandbox::ExecOutput) -> String {
+    let seen = match out.exit_code() {
+        Some(0) => "tx file visible, agent log written",
+        Some(sandbox::WAIT_MISSING) => "tx file visible, agent log NOT written",
+        Some(sandbox::PROBE_MISSING) => "tx file NOT visible",
+        _ => "unknown",
+    };
+    let when = at
+        .map(|d| format!(" at {:.1}s", d.as_secs_f64()))
+        .unwrap_or_default();
+    format!("launch {n}{when}: {seen} in the guest; {out}")
+}
+
+/// Folder of the bridge home that keeps the logs of the last failed starts,
+/// and of the last starts that needed the agent launched again.
+pub const FAILED_STARTS_DIR: &str = "failed-starts";
+/// Starts kept in [`FAILED_STARTS_DIR`]; the oldest are removed.
+const MAX_FAILED_STARTS: usize = 10;
+/// Bytes kept from the end of each agent log of a kept start.
+const MAX_KEPT_LOG: u64 = 64 * 1024;
+
+/// The last `max` bytes of a log the sandbox wrote in `rx\`, and its size.
+/// The sandbox controls `rx\`: a link, a junction or a folder in place of
+/// the log is refused, never followed.
+fn read_log_tail(path: &Path, max: u64) -> io::Result<(Vec<u8>, u64)> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let info = win::file_info(&f)?;
+    if info.is_reparse_point() || info.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(io::Error::other("not a plain file"));
+    }
+    f.seek(SeekFrom::Start(info.size.saturating_sub(max)))?;
+    let mut tail = Vec::new();
+    f.take(max).read_to_end(&mut tail)?;
+    Ok((tail, info.size))
+}
+
+/// A folder, not a link or junction to one.
+fn is_plain_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|md| md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+        .unwrap_or(false)
+}
+
+/// Why the logs of a start are kept.
+#[derive(Debug, Clone, Copy)]
+enum StartOutcome<'a> {
+    /// The start failed with this error.
+    Failed(&'a str),
+    /// The agent answered, but only after a relaunch.
+    Relaunched,
+}
+
+/// Copy what explains a failed start, or one that needed the agent launched
+/// again, into `<home>\failed-starts\<session>\` (#50): `start.txt` (the
+/// outcome, each launch of the agent by `wsb exec`) and the end of each
+/// agent log. A failed start is copied before the cleanup deletes the
+/// session folder, a relaunched one once the whole start succeeded (before
+/// a stop deletes it). Only the last
+/// [`MAX_FAILED_STARTS`] are kept.
+fn keep_start_logs(
+    home: &Path,
+    st: &SessionState,
+    outcome: StartOutcome<'_>,
+    launches: &[String],
+) -> io::Result<PathBuf> {
+    let dir = home.join(FAILED_STARTS_DIR);
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    if !is_plain_dir(&dir) {
+        return Err(io::Error::other(format!(
+            "{} is not a plain folder",
+            dir.display()
+        )));
+    }
+    prune_failed_starts(&dir, MAX_FAILED_STARTS - 1);
+    let layout = st.layout();
+    let name = layout
+        .root
+        .file_name()
+        .ok_or_else(|| io::Error::other("the session folder has no name"))?;
+    let dest = dir.join(name);
+    fs::create_dir(&dest)?;
+
+    let mut report = match outcome {
+        StartOutcome::Failed(error) => format!(
+            "# failed start of {}\nerror: {}\n",
+            layout.root.display(),
+            sanitize_line(error)
+        ),
+        StartOutcome::Relaunched => format!(
+            "# start of {}\noutcome: the agent answered after {} launches\n",
+            layout.root.display(),
+            launches.len()
+        ),
+    };
+    report.push_str(&format!(
+        "mode: {}\nsandbox id: {}\nhost build: {}\n",
+        st.mode.as_str(),
+        if st.sandbox_id.is_empty() {
+            "-"
+        } else {
+            &st.sandbox_id
+        },
+        crate::BUILD_ID
+    ));
+    for l in launches {
+        report.push_str(&sanitize_line(l));
+        report.push('\n');
+    }
+    report.push_str("# the logs kept next to this file were written in the sandbox: untrusted\n");
+    let mut logs = vec![layout.agent_log()];
+    if st.desktop.is_some() {
+        logs.push(layout.desktop_log());
+    }
+    for path in logs {
+        let Some(file) = path.file_name() else {
+            continue;
+        };
+        let line = match read_log_tail(&path, MAX_KEPT_LOG) {
+            Ok((tail, size)) => {
+                fs::write(dest.join(file), &tail)?;
+                format!("last {} of {size} bytes kept", tail.len())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => "absent".to_string(),
+            Err(e) => format!("not kept ({e})"),
+        };
+        report.push_str(&format!("{}: {line}\n", file.to_string_lossy()));
+    }
+    fs::write(dest.join("start.txt"), report)?;
+    Ok(dest)
+}
+
+/// Remove the oldest failed starts kept in `dir` so that at most `keep`
+/// remain. Their names are session names, which start with the creation
+/// time: sorted by name, the oldest come first.
+fn prune_failed_starts(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut kept: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| is_plain_dir(p))
+        .collect();
+    kept.sort();
+    let excess = kept.len().saturating_sub(keep);
+    for p in kept.into_iter().take(excess) {
+        let _ = fs::remove_dir_all(p);
+    }
+}
+
+/// Reader of the guest-to-host file of a channel, from its start: where the
+/// agent writes its Hello.
+fn hello_reader(state: &SessionState, kind: ChannelKind) -> Result<FrameReader, String> {
     let files = channel_files(state, kind)?;
     let reader = FileReader::open(
         &files.rx,
@@ -1561,16 +1869,17 @@ pub fn wait_handshake(
         Some(files.rx_id),
     )
     .map_err(|e| e.to_string())?;
-    let mut frames = FrameReader::new(reader, state.max_payload);
-    let deadline = Instant::now() + timeout;
-    let f = frames
-        .read_frame(Some(deadline), Some(win::ctrl_c_flag()))
-        .map_err(|e| match e {
-            ReadError::Transport(TransportError::TimedOut) => {
-                format!("agent did not answer within {}s", timeout.as_secs())
-            }
-            e => format!("waiting for agent hello: {e}"),
-        })?;
+    Ok(FrameReader::new(reader, state.max_payload))
+}
+
+/// Read and check the agent's Hello. `None` when `deadline` passed first:
+/// the reader can be used again for a later deadline.
+fn read_hello(frames: &mut FrameReader, deadline: Instant) -> Result<Option<Hello>, String> {
+    let f = match frames.read_frame(Some(deadline), Some(win::ctrl_c_flag())) {
+        Ok(f) => f,
+        Err(ReadError::Transport(TransportError::TimedOut)) => return Ok(None),
+        Err(e) => return Err(format!("waiting for agent hello: {e}")),
+    };
     match f.msg_type {
         MessageType::Hello if f.stream_id == SESSION_STREAM => {
             let h = Hello::decode(&f.payload).map_err(|e| e.to_string())?;
@@ -1581,7 +1890,7 @@ pub fn wait_handshake(
                 ));
             }
             check_agent_build(&h.info)?;
-            Ok(h)
+            Ok(Some(h))
         }
         MessageType::Error => {
             let p = ErrorPayload::decode(&f.payload).map_err(|e| e.to_string())?;
@@ -2233,6 +2542,231 @@ mod tests {
         assert_eq!(check_timeout_ms(0), 60_000);
         assert_eq!(check_timeout_ms(1024 * 1024 * 1024), 111_000);
         assert_eq!(check_timeout_ms(u64::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn silent_agent_is_launched_again_within_the_handshake_timeout() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(120);
+        // Launches 2 and 3 after 20 s of silence each, then the last wait
+        // runs to the deadline.
+        assert_eq!(
+            hello_wait_slice(t0, deadline, 1),
+            (t0 + AGENT_RELAUNCH_AFTER, true)
+        );
+        let t1 = t0 + AGENT_RELAUNCH_AFTER;
+        assert_eq!(
+            hello_wait_slice(t1, deadline, 2),
+            (t1 + AGENT_RELAUNCH_AFTER, true)
+        );
+        assert_eq!(
+            hello_wait_slice(t1 + AGENT_RELAUNCH_AFTER, deadline, MAX_AGENT_LAUNCHES),
+            (deadline, false)
+        );
+        // A timeout shorter than the relaunch delay: one launch only.
+        let short = t0 + Duration::from_secs(10);
+        assert_eq!(hello_wait_slice(t0, short, 1), (short, false));
+        // Never a relaunch whose wait would end at or past the deadline.
+        let tight = t0 + AGENT_RELAUNCH_AFTER;
+        assert_eq!(hello_wait_slice(t0, tight, 1), (tight, false));
+    }
+
+    #[test]
+    fn hello_wait_resumes_after_a_timed_out_wait() {
+        let root = std::env::temp_dir().join(format!("wsbb-hello-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut st = state(&root, 1);
+        let l = st.layout();
+        fs::create_dir_all(l.tx_dir()).unwrap();
+        fs::create_dir_all(l.rx_dir()).unwrap();
+        let cap = st.max_file_size;
+        st.tx_id = crate::transport::create_transport_file(&l.tx_file(), H2G_FORMAT, cap).unwrap();
+        st.rx_id = crate::transport::create_transport_file(&l.rx_file(), G2H_FORMAT, cap).unwrap();
+        fs::write(l.lock_file(), [0u8; 16]).unwrap();
+
+        let mut frames = hello_reader(&st, ChannelKind::Exec).unwrap();
+        // Nothing written yet: the wait times out, no error.
+        let soon = Instant::now() + Duration::from_millis(200);
+        assert_eq!(read_hello(&mut frames, soon).unwrap(), None);
+
+        // A later launch answers: the same reader gets the Hello.
+        let hello = Hello {
+            min_version: MIN_SUPPORTED_VERSION,
+            max_version: MAX_SUPPORTED_VERSION,
+            selected_version: MAX_SUPPORTED_VERSION,
+            pid: 42,
+            max_payload: 1024,
+            info: format!("agent;build={}", crate::BUILD_ID),
+        };
+        let mut w = FileWriter::open(&l.rx_file(), G2H_FORMAT, cap, false, false, None).unwrap();
+        write_frame(
+            &mut w,
+            &Frame::new(MessageType::Hello, SESSION_STREAM, hello.encode()),
+            1024,
+        )
+        .unwrap();
+        let later = Instant::now() + Duration::from_secs(5);
+        let got = read_hello(&mut frames, later).unwrap().unwrap();
+        assert_eq!(got.pid, 42);
+        drop((frames, w));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn log_tail_is_bounded_and_never_follows_a_junction() {
+        let root = std::env::temp_dir().join(format!("wsbb-tail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("target")).unwrap();
+        let log = root.join("agent.log");
+        fs::write(&log, b"0123456789").unwrap();
+        assert_eq!(read_log_tail(&log, 4).unwrap(), (b"6789".to_vec(), 10));
+        assert_eq!(
+            read_log_tail(&log, 64).unwrap(),
+            (b"0123456789".to_vec(), 10)
+        );
+        let missing = read_log_tail(&root.join("none.log"), 64).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        // A folder, or a junction the sandbox put in place of the log.
+        assert!(read_log_tail(&root.join("target"), 64).is_err());
+        fs::write(root.join("target").join("secret"), b"host data").unwrap();
+        let link = root.join("link.log");
+        let made = Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(root.join("target"))
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(read_log_tail(&link, 64).is_err());
+        assert!(!is_plain_dir(&link));
+        fs::remove_dir(&link).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_start_keeps_its_logs_and_only_the_last_ones() {
+        let home = std::env::temp_dir().join(format!("wsbb-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let mut st = state(&home.join("sessions").join("s-2000000000-1-0"), 1);
+        st.mode = SessionMode::Wsb;
+        st.sandbox_id = "e8aa91d4-9a58-4fc6-8bf4-c8c7e922b302".into();
+        let l = st.layout();
+        fs::create_dir_all(l.rx_dir()).unwrap();
+        fs::write(l.agent_log(), b"agent starting\n").unwrap();
+        // Older failed starts, over the limit.
+        let kept_dir = home.join(FAILED_STARTS_DIR);
+        for i in 0..MAX_FAILED_STARTS + 2 {
+            fs::create_dir_all(kept_dir.join(format!("s-{}-1-0", 1_000_000_000 + i))).unwrap();
+        }
+
+        let launches = vec!["launch 1: wsb exec succeeded after 1 run(s), no output".to_string()];
+        let dest = keep_start_logs(
+            &home,
+            &st,
+            StartOutcome::Failed("agent did not answer\x1b[2J"),
+            &launches,
+        )
+        .unwrap();
+        assert_eq!(dest, kept_dir.join("s-2000000000-1-0"));
+        let report = fs::read_to_string(dest.join("start.txt")).unwrap();
+        assert!(
+            report.contains("error: agent did not answer^[[2J"),
+            "{report}"
+        );
+        assert!(report.contains("sandbox id: e8aa91d4-9a58-4fc6-8bf4-c8c7e922b302"));
+        assert!(report.contains("launch 1: wsb exec succeeded after 1 run(s)"));
+        assert!(
+            report.contains("agent.log: last 15 of 15 bytes kept"),
+            "{report}"
+        );
+        assert!(!report.contains("desktop.log"));
+        assert_eq!(
+            fs::read(dest.join("agent.log")).unwrap(),
+            b"agent starting\n"
+        );
+
+        let left: Vec<String> = fs::read_dir(&kept_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left.len(), MAX_FAILED_STARTS);
+        assert!(!left.contains(&"s-1000000000-1-0".to_string()));
+        assert!(left.contains(&"s-1000000011-1-0".to_string()));
+
+        // No log at all: the agent never wrote one.
+        let mut st2 = state(&home.join("sessions").join("s-2000000001-1-0"), 1);
+        st2.mode = SessionMode::Wsb;
+        let dest2 = keep_start_logs(&home, &st2, StartOutcome::Failed("x"), &[]).unwrap();
+        let report2 = fs::read_to_string(dest2.join("start.txt")).unwrap();
+        assert!(report2.contains("agent.log: absent"), "{report2}");
+        assert!(report2.contains("sandbox id: -"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn launch_line_tells_whether_the_guest_saw_the_tx_file() {
+        let out = |stdout: &str| sandbox::ExecOutput {
+            attempts: 1,
+            stdout: stdout.into(),
+        };
+        assert_eq!(
+            launch_line(1, None, &out("{\r\n  \"ExitCode\": 0\r\n}")),
+            "launch 1: tx file visible, agent log written in the guest; wsb exec succeeded after 1 run(s), output: { \"ExitCode\": 0 }"
+        );
+        assert!(
+            launch_line(
+                2,
+                Some(Duration::from_millis(20_600)),
+                &out("{\"ExitCode\": 3}")
+            )
+            .starts_with("launch 2 at 20.6s: tx file NOT visible in the guest; ")
+        );
+        assert!(
+            launch_line(1, None, &out("{\"ExitCode\": 4}"))
+                .starts_with("launch 1: tx file visible, agent log NOT written in the guest; ")
+        );
+        assert!(launch_line(1, None, &out("")).starts_with("launch 1: unknown in the guest; "));
+        assert_eq!(guest_tx_file(), r"C:\bridge\tx\stream.bin");
+        assert_eq!(guest_agent_log(), r"C:\bridge\rx\agent.log");
+    }
+
+    #[test]
+    fn relaunched_start_keeps_its_logs() {
+        let home = std::env::temp_dir().join(format!("wsbb-relaunched-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let mut st = state(&home.join("sessions").join("s-2000000002-1-0"), 1);
+        st.mode = SessionMode::Wsb;
+        st.sandbox_id = "e8aa91d4-9a58-4fc6-8bf4-c8c7e922b302".into();
+        let l = st.layout();
+        fs::create_dir_all(l.rx_dir()).unwrap();
+        // The second agent appends to the log of the first one.
+        fs::write(
+            l.agent_log(),
+            b"agent[10]: agent starting\nagent[20]: agent starting\nagent[20]: handshake done\n",
+        )
+        .unwrap();
+        let launches = vec![
+            "launch 1: wsb exec succeeded after 1 run(s), no output".to_string(),
+            "launch 2 at 20.4s: wsb exec succeeded after 1 run(s), no output".to_string(),
+        ];
+        let dest = keep_start_logs(&home, &st, StartOutcome::Relaunched, &launches).unwrap();
+        assert_eq!(dest, home.join(FAILED_STARTS_DIR).join("s-2000000002-1-0"));
+        let report = fs::read_to_string(dest.join("start.txt")).unwrap();
+        assert!(
+            report.contains("outcome: the agent answered after 2 launches"),
+            "{report}"
+        );
+        assert!(!report.contains("error:"));
+        assert!(report.contains("launch 2 at 20.4s"));
+        assert!(
+            fs::read_to_string(dest.join("agent.log"))
+                .unwrap()
+                .contains("agent[10]: agent starting")
+        );
+        // The session itself is left as it is.
+        assert!(l.agent_log().exists());
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

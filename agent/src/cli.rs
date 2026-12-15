@@ -7,6 +7,7 @@ use wsb_core::args::{Args, check_payload};
 use wsb_core::diagnostics::{benchmark, fsprobe};
 use wsb_core::transport::PollConfig;
 
+use crate::guest;
 use crate::guest::agent::{self, AgentConfig};
 use crate::guest::desktop::{self as desktop_agent, DesktopConfig};
 use crate::guest::{export, staged};
@@ -90,7 +91,19 @@ fn cmd_agent(a: &mut Args) -> Result<i32, String> {
     cfg.rx_path = rx.ok_or("agent: --rx is required")?;
     cfg.log_path = log;
     cfg.poll = PollConfig::adaptive(Duration::from_millis(pmin), Duration::from_millis(pmax));
-    agent::run(cfg).map(|_| 0)
+    // Started detached by `wsb exec`: stderr goes nowhere, so the log file
+    // is the only trace of a start that fails before the handshake (#50).
+    if let Some(p) = &cfg.log_path {
+        guest::init_log(p);
+    }
+    guest::log(&format!(
+        "agent {} (build {}) starting",
+        env!("CARGO_PKG_VERSION"),
+        wsb_core::BUILD_ID
+    ));
+    agent::run(cfg).map(|_| 0).inspect_err(|e| {
+        guest::log(&format!("agent stopped: {e}"));
+    })
 }
 
 fn cmd_desktop_agent(a: &mut Args) -> Result<i32, String> {
