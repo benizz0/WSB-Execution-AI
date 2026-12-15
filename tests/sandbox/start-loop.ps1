@@ -6,8 +6,9 @@
 # `exit 0`, and stops it; -PauseAfterStop waits that many seconds after
 # each stop (0: start again at once, the case seen in #50).
 # Prints a line for each round that failed or needed the agent launched
-# again, then one PASS/FAIL line per check. A failed start keeps its logs
-# in <bridge home>\failed-starts (the path is in the round's line).
+# again, then one PASS/FAIL line per check. A failed start, and one that
+# needed the agent launched again, keeps its logs in
+# <bridge home>\failed-starts (the path is in the round's line).
 # Needs no active session. Lasts about 15 s per round.
 # Written for Windows PowerShell 5.1.
 param(
@@ -52,7 +53,10 @@ for ($i = 1; $i -le $Count; $i++) {
         $startSecs += $s.Secs
         if ($again -gt 0) {
             $relaunched++
-            "round ${i}: start ok after $($s.Secs) s with $again relaunch(es) of the agent"
+            $kept = ($s.Out | ForEach-Object {
+                    if ($_ -match 'answered after \d+ launches; logs kept in (.*)$') { $Matches[1] }
+                } | Select-Object -First 1)
+            "round ${i}: start ok after $($s.Secs) s with $again relaunch(es) of the agent; logs: $kept"
         }
         $e = Run @('exec', 'exit 0')
         if ($e.Code -ne 0) {
